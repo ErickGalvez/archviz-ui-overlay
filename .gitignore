@@ -1,0 +1,5 @@
+# This is the UE5 engine's own Pixel Streaming frontend folder — track only
+# our custom overlay, not the vendored player.js/showcase.js bundles or assets.
+*
+!.gitignore
+!archviz-ui.js

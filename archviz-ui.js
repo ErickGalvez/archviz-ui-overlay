@@ -1,0 +1,1680 @@
+// ============================================================
+//  ArchViz Custom UI — injected into original player.html
+//  player.js runs untouched underneath, all input intact.
+// ============================================================
+
+(function() {
+
+// ── LOW-LATENCY PLAYOUT ─────────────────────────────────────
+// Symptom: a hitch/lag right at stream start, then a burst of fast
+// "catching up" motion. Cause: Chrome's WebRTC jitter buffer grows to
+// absorb network jitter, and jitter is worst right when the connection
+// is still establishing (TURN relay handshake, DTLS, ICE). Once the
+// path stabilizes, Chrome plays back the backlog faster than real-time
+// to drain the oversized buffer — that's the catch-up burst. Pinning
+// playoutDelayHint low keeps the buffer from ballooning in the first
+// place, so there's nothing to catch up from. 0.1s is a deliberately
+// modest value — low enough to avoid the growth/drain cycle, but not
+// 0, so there's still some slack for real jitter on relayed/mobile
+// connections. Tune down toward 0 if hitches persist and mobile
+// networks prove clean enough to tolerate it; tune up if new
+// micro-stutters appear on rougher connections.
+(function setupLowLatencyPlayout() {
+  function applyPlayoutDelayHint(pc) {
+    if (!pc) return;
+    pc.getReceivers().forEach(r => {
+      if (r.track && r.track.kind === 'video' && 'playoutDelayHint' in r) {
+        r.playoutDelayHint = 0.1;
+      }
+    });
+  }
+  function attachWhenReady() {
+    if (!window.pixelStreaming || typeof window.pixelStreaming.addEventListener !== 'function') {
+      setTimeout(attachWhenReady, 200);
+      return;
+    }
+    window.pixelStreaming.addEventListener('videoInitialized', () => {
+      const wrtc = window.pixelStreaming.webRtcController;
+      const pc = wrtc && wrtc.peerConnectionController && wrtc.peerConnectionController.peerConnection;
+      applyPlayoutDelayHint(pc);
+    });
+  }
+  attachWhenReady();
+})();
+
+// ── SESSION PERFORMANCE MONITOR — logs real hitches/drops, not the tab's rAF rate ──
+// The "FPS" pill further down measures the browser's own animation-frame cadence,
+// which is a poor proxy for stream health (it reads ~60 regardless of whether a
+// decoded video frame actually arrived on time). This instead reads the WebRTC
+// inbound-rtp stats directly — framesDropped, freezeCount and totalFreezesDuration
+// are what the browser itself considers a real hitch.
+(function setupPerfMonitor() {
+  const POLL_MS = 2000;
+  const FPS_BAD_THRESHOLD = 45; // stream target is 60fps
+  let prevReport = null;
+  let sessionStartMs = null;
+  window.avPerfLog = [];
+
+  function persist(entry) {
+    try {
+      const key = 'avPerfLog_lastSession';
+      const existing = JSON.parse(localStorage.getItem(key) || '[]');
+      existing.push(entry);
+      localStorage.setItem(key, JSON.stringify(existing));
+    } catch (e) {}
+  }
+
+  function bumpBadge() {
+    const wrap = document.getElementById('av-hitch-wrap');
+    const count = document.getElementById('av-hitch-count');
+    if (!wrap || !count) return;
+    count.textContent = (parseInt(count.textContent, 10) || 0) + 1;
+    wrap.classList.remove('flash');
+    void wrap.offsetWidth; // restart animation
+    wrap.classList.add('flash');
+  }
+
+  function logEvent(type, detail) {
+    const entry = {
+      t: sessionStartMs ? Number(((Date.now() - sessionStartMs) / 1000).toFixed(1)) : 0,
+      type, detail, at: new Date().toISOString()
+    };
+    window.avPerfLog.push(entry);
+    persist(entry);
+    if (type === 'freeze' || type === 'fps_drop') bumpBadge();
+    console.log('[ArchViz][perf]', type, detail);
+  }
+
+  async function poll() {
+    try {
+      const wrtc = window.pixelStreaming && window.pixelStreaming.webRtcController;
+      const pc = wrtc && wrtc.peerConnectionController && wrtc.peerConnectionController.peerConnection;
+      if (!pc) return;
+      const stats = await pc.getStats();
+      stats.forEach(report => {
+        if (report.type !== 'inbound-rtp' || report.kind !== 'video') return;
+        if (prevReport) {
+          const dFreeze = (report.freezeCount || 0) - (prevReport.freezeCount || 0);
+          const dFreezeDur = (report.totalFreezesDuration || 0) - (prevReport.totalFreezesDuration || 0);
+          const dDropped = (report.framesDropped || 0) - (prevReport.framesDropped || 0);
+          const dDecoded = (report.framesDecoded || 0) - (prevReport.framesDecoded || 0);
+          const dt = (report.timestamp - prevReport.timestamp) / 1000;
+          const liveFps = dt > 0 ? dDecoded / dt : 0;
+          if (dFreeze > 0) logEvent('freeze', { count: dFreeze, durationMs: Math.round(dFreezeDur * 1000) });
+          if (dDropped > 2) logEvent('frame_drop', { dropped: dDropped });
+          if (dt > 0 && liveFps < FPS_BAD_THRESHOLD) logEvent('fps_drop', { fps: Math.round(liveFps) });
+        }
+        prevReport = report;
+      });
+    } catch (e) { /* stats not ready yet */ }
+  }
+
+  function attachWhenReady() {
+    if (!window.pixelStreaming || typeof window.pixelStreaming.addEventListener !== 'function') {
+      setTimeout(attachWhenReady, 200);
+      return;
+    }
+    window.pixelStreaming.addEventListener('videoInitialized', () => {
+      if (sessionStartMs) return;
+      sessionStartMs = Date.now();
+      setInterval(poll, POLL_MS);
+    });
+  }
+  attachWhenReady();
+
+  // Manual export any time: run avExportPerfLog() in the browser console.
+  // Also auto-exports when the session timer ends (see setupSessionTimer below).
+  window.avExportPerfLog = () => {
+    const blob = new Blob([JSON.stringify(window.avPerfLog, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'archviz-perf-' + Date.now() + '.json';
+    a.click();
+  };
+})();
+
+// ── SESSION TIMER — auto-disconnect after a fixed duration ────
+(function setupSessionTimer() {
+  const SESSION_LIMIT_MS = 15 * 60 * 1000; // 15 minutes
+  const WARN_AT_MS = 60 * 1000;
+  const CRITICAL_AT_MS = 15 * 1000;
+  let startMs = null;
+  let tickInterval = null;
+  let ended = false;
+
+  function fmt(ms) {
+    const s = Math.max(0, Math.ceil(ms / 1000));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  function tick() {
+    if (!startMs || ended) return;
+    const remaining = SESSION_LIMIT_MS - (Date.now() - startMs);
+    const el = document.getElementById('av-session-time');
+    if (el) {
+      el.textContent = fmt(remaining);
+      el.classList.toggle('warn', remaining <= WARN_AT_MS && remaining > CRITICAL_AT_MS);
+      el.classList.toggle('critical', remaining <= CRITICAL_AT_MS && remaining > 0);
+    }
+    if (remaining <= 0) {
+      ended = true;
+      clearInterval(tickInterval);
+      if (typeof window.avExportPerfLog === 'function') window.avExportPerfLog();
+      try { window.pixelStreaming && window.pixelStreaming.disconnect(); } catch (e) {}
+    }
+  }
+
+  function attachWhenReady() {
+    if (!window.pixelStreaming || typeof window.pixelStreaming.addEventListener !== 'function') {
+      setTimeout(attachWhenReady, 200);
+      return;
+    }
+    window.pixelStreaming.addEventListener('videoInitialized', () => {
+      if (startMs) return;
+      startMs = Date.now();
+      tick();
+      tickInterval = setInterval(tick, 1000);
+    });
+  }
+  attachWhenReady();
+})();
+
+// ── ROOM — multi-viewer presence, raised hands, camera-control handoff ──
+// Wilbur happily serves the same running turn to more than one connected
+// viewer, but only one camera should actually be driven at a time. This
+// coordinates that through launcher-server.js's public /api/room/* routes
+// (reachable over the same tunnel as the lobby queue) — first joiner is
+// host/seller, everyone after is a guest/buyer who can raise a hand and be
+// handed the wheel, then hand it back.
+(function setupRoom() {
+  const API_BASE = 'https://api.g-741studio.com';
+  const POLL_MS = 2000;
+  const HEARTBEAT_MS = 8000;
+  let myId = null;
+  let state = { hostId: null, controllerId: null, count: 1, participants: [] };
+
+  // Fail-open: until we've actually joined a room, don't block input — that
+  // way a launcher-server outage degrades to today's ungated single-viewer
+  // behaviour instead of locking everyone out.
+  window.avAmInControl = () => !myId || state.controllerId === myId;
+
+  window.avNudgeNoControl = () => {
+    const btn = document.getElementById('av-raisehand-btn');
+    if (!btn) return;
+    btn.classList.remove('nudge');
+    void btn.offsetWidth;
+    btn.classList.add('nudge');
+  };
+
+  async function api(path, body) {
+    try {
+      const r = await fetch(API_BASE + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      });
+      return await r.json();
+    } catch (e) { return { ok: false }; }
+  }
+
+  function render() {
+    const countEl = document.getElementById('av-stat-viewers');
+    if (countEl) countEl.textContent = state.count;
+
+    const inControl = window.avAmInControl();
+    const controller = state.participants.find(p => p.id === state.controllerId);
+
+    const gate = document.getElementById('av-controlgate');
+    if (gate) {
+      gate.classList.toggle('active', !!myId && !inControl);
+      const label = document.getElementById('av-controlgate-label');
+      if (label) label.textContent = (controller ? controller.name : 'Host') + ' has the camera';
+    }
+
+    const handBtn = document.getElementById('av-raisehand-btn');
+    if (handBtn) {
+      const me = state.participants.find(p => p.id === myId);
+      handBtn.classList.toggle('active', !!(me && me.raisedHand));
+      handBtn.style.display = inControl ? 'none' : 'flex';
+    }
+
+    const releaseBtn = document.getElementById('av-release-btn');
+    if (releaseBtn) releaseBtn.style.display = (inControl && myId && myId !== state.hostId) ? 'flex' : 'none';
+
+    const queueWrap = document.getElementById('av-handqueue');
+    if (queueWrap) {
+      const raised = state.participants.filter(p => p.raisedHand && p.id !== myId);
+      if (inControl && raised.length) {
+        queueWrap.innerHTML = raised.map(p =>
+          `<div class="av-hq-row"><span>${p.name}</span><button onclick="avGrantControl('${p.id}')">Give control</button></div>`
+        ).join('');
+        queueWrap.style.display = 'block';
+      } else {
+        queueWrap.style.display = 'none';
+      }
+    }
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch(API_BASE + '/api/room/state').then(res => res.json());
+      state = r;
+      render();
+    } catch (e) { /* launcher-server unreachable — stay fail-open */ }
+  }
+
+  window.avToggleRaiseHand = async () => {
+    const me = state.participants.find(p => p.id === myId);
+    const next = !(me && me.raisedHand);
+    await api('/api/room/raise-hand', { id: myId, raised: next });
+    poll();
+  };
+  window.avGrantControl = async targetId => {
+    await api('/api/room/grant-control', { granterId: myId, targetId });
+    poll();
+  };
+  window.avReleaseControl = async () => {
+    await api('/api/room/release-control', { id: myId });
+    poll();
+  };
+
+  function attachWhenReady() {
+    if (!window.pixelStreaming || typeof window.pixelStreaming.addEventListener !== 'function') {
+      setTimeout(attachWhenReady, 200);
+      return;
+    }
+    window.pixelStreaming.addEventListener('videoInitialized', async () => {
+      if (myId) return;
+      const joined = await api('/api/room/join', { name: 'Guest-' + Math.floor(1000 + Math.random() * 9000) });
+      if (joined.ok) myId = joined.id;
+      poll();
+      setInterval(poll, POLL_MS);
+      setInterval(() => { if (myId) api('/api/room/heartbeat', { id: myId }); }, HEARTBEAT_MS);
+      window.addEventListener('beforeunload', () => {
+        if (myId) navigator.sendBeacon(API_BASE + '/api/room/leave', new Blob([JSON.stringify({ id: myId })], { type: 'application/json' }));
+      });
+    });
+  }
+  attachWhenReady();
+})();
+
+// ── FONTS & ICONS ────────────────────────────────────────────
+function loadStyle(href) {
+  const l = document.createElement('link');
+  l.rel = 'stylesheet'; l.href = href;
+  document.head.appendChild(l);
+}
+loadStyle('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;1,300&family=DM+Mono:wght@300;400&display=swap');
+loadStyle('https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css');
+
+// ── CSS ──────────────────────────────────────────────────────
+const style = document.createElement('style');
+style.textContent = `
+:root {
+  --bg: #080807;
+  --surface: #0f0f0d;
+  --border: rgba(255,255,255,0.06);
+  --border-hover: rgba(255,255,255,0.14);
+  --text: #ede9e2;
+  --text-dim: rgba(237,233,226,0.4);
+  --text-dimmer: rgba(237,233,226,0.2);
+  --gold: #c8a96e;
+  --gold-dim: rgba(200,169,110,0.12);
+  --serif: 'Cormorant Garamond', Georgia, serif;
+  --mono: 'DM Mono', monospace;
+  --panel-w: 188px;
+  --left-w: 48px;
+  --top-h: 44px;
+  --bottom-h: 32px;
+}
+
+/* Hide default PS UI elements */
+#playerUI > *:not(#videoElementParent),
+#settingsButton, #statsButton, #fullscreenButton,
+#minimizeButton, #qualityControlOwnershipButton,
+#uiFeatureElement, #settingsPanel, #statsPanel,
+.settingsContainer, #controls, #controlsContainer {
+  display: none !important;
+}
+
+/* Restyle connect/play overlays */
+#connectOverlay, #playOverlay, #disconnectOverlay {
+  background: rgba(8,8,7,0.92) !important;
+  font-family: var(--serif) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 20px !important;
+  z-index: 50 !important;
+}
+#connectOverlay.hiddenState,
+#playOverlay.hiddenState,
+#disconnectOverlay.hiddenState { display: none !important; }
+
+#connectOverlay::before, #playOverlay::before {
+  content: 'ArchViz';
+  font-family: var(--serif);
+  font-size: 42px;
+  font-weight: 300;
+  letter-spacing: 0.25em;
+  color: var(--gold);
+  text-transform: uppercase;
+}
+
+#connectButton, #playButton {
+  font-family: var(--mono) !important;
+  font-size: 10px !important;
+  letter-spacing: 0.16em !important;
+  text-transform: uppercase !important;
+  padding: 12px 28px !important;
+  background: var(--gold-dim) !important;
+  border: 0.5px solid var(--gold) !important;
+  color: var(--gold) !important;
+  border-radius: 2px !important;
+  cursor: pointer !important;
+}
+
+/* ── SHELL ── */
+.av-shell {
+  position: fixed; inset: 0;
+  display: grid;
+  grid-template-rows: var(--top-h) 1fr var(--bottom-h);
+  grid-template-columns: 1fr;
+  z-index: 20;
+  pointer-events: none;
+  font-family: var(--mono);
+}
+
+.av-topbar {
+  grid-column: 1 / -1; grid-row: 1;
+  display: flex; align-items: center;
+  padding: 0 16px 0 12px; gap: 18px;
+  border-bottom: 0.5px solid var(--border);
+  background: rgba(8,8,7,0.88);
+  backdrop-filter: blur(12px);
+  pointer-events: all; color: var(--text);
+}
+.av-logo { font-family: var(--serif); font-size: 17px; font-weight: 300; letter-spacing: 0.18em; color: var(--gold); text-transform: uppercase; }
+.av-proj { font-size: 10px; color: var(--text-dim); letter-spacing: 0.1em; text-transform: uppercase; border-left: 0.5px solid var(--border); padding-left: 18px; }
+.av-gap { flex: 1; }
+.av-status { display: flex; align-items: center; gap: 6px; font-size: 9px; letter-spacing: 0.1em; color: var(--text-dim); text-transform: uppercase; }
+.av-dot { width: 5px; height: 5px; border-radius: 50%; background: #4a9; animation: avblink 2.5s ease-in-out infinite; }
+@keyframes avblink { 0%,100%{opacity:1} 50%{opacity:0.3} }
+.av-modes { display: flex; gap: 2px; }
+.av-mode { font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; padding: 4px 10px; border: 0.5px solid transparent; border-radius: 2px; cursor: pointer; color: var(--text-dim); background: none; font-family: var(--mono); transition: all 0.15s; }
+.av-mode:hover { color: var(--text); border-color: var(--border); }
+.av-mode.active { color: var(--gold); border-color: rgba(200,169,110,0.3); background: var(--gold-dim); }
+
+/* ── BOTTOM STRIP — consolidates orbit, settings, share, cameras, rooms ── */
+.av-bottombar {
+  grid-column: 1 / -1; grid-row: 3;
+  display: flex; align-items: center;
+  padding: 0 14px; gap: 6px;
+  border-top: 0.5px solid var(--border);
+  background: rgba(8,8,7,0.88);
+  backdrop-filter: blur(12px);
+  pointer-events: all; color: var(--text);
+  overflow-x: auto; scrollbar-width: none;
+}
+.av-bottombar::-webkit-scrollbar { display: none; }
+.av-bsep { width: 0.5px; height: 22px; background: var(--border); flex-shrink: 0; margin: 0 4px; }
+.av-bgap { flex: 1; min-width: 12px; }
+.av-tool { width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; border-radius: 4px; cursor: pointer; color: var(--text-dimmer); font-size: 14px; border: none; background: none; transition: all 0.15s; flex-shrink: 0; }
+.av-tool:hover { color: var(--text); background: rgba(255,255,255,0.05); }
+.av-tool.active { color: var(--gold); }
+
+.av-panel {
+  grid-column: 3; grid-row: 2;
+  border-left: 0.5px solid var(--border);
+  background: rgba(8,8,7,0.88); backdrop-filter: blur(12px);
+  overflow-y: auto; scrollbar-width: none; pointer-events: all; color: var(--text);
+}
+.av-panel::-webkit-scrollbar { display: none; }
+.av-section { border-bottom: 0.5px solid var(--border); padding: 14px; }
+.av-slabel { font-size: 8px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--text-dimmer); margin-bottom: 12px; }
+
+.av-tod-time { font-family: var(--serif); font-size: 13px; font-weight: 300; color: var(--gold); letter-spacing: 0.08em; text-align: center; margin-bottom: 10px; user-select: none; -webkit-user-select: none; transition: opacity 0.15s ease; }
+.av-tod-time.settling { animation: av-tod-pulse 0.7s ease-in-out infinite; }
+@keyframes av-tod-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+.av-tod-track { height: 3px; background: rgba(255,255,255,0.06); border-radius: 2px; position: relative; cursor: pointer; margin-bottom: 6px; }
+.av-tod-fill { position: absolute; left: 0; top: 0; height: 100%; background: linear-gradient(90deg, #6b8cba 0%, #c8a96e 55%, #e07040 100%); border-radius: 2px; pointer-events: none; }
+.av-tod-thumb { position: absolute; top: 50%; transform: translate(-50%,-50%); width: 11px; height: 11px; border-radius: 50%; background: var(--gold); border: 1.5px solid var(--bg); cursor: grab; }
+.av-tod-labels { display: flex; justify-content: space-between; font-size: 8px; color: var(--text-dimmer); letter-spacing: 0.05em; user-select: none; -webkit-user-select: none; }
+
+.av-mat-tabs { display: flex; gap: 3px; margin-bottom: 10px; }
+.av-mat-tab { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 7px 2px; border-radius: 4px; cursor: pointer; border: 1px solid transparent; background: rgba(255,255,255,0.02); transition: all 0.15s; }
+.av-mat-tab i { font-size: 14px; color: var(--text-dimmer); transition: color 0.15s; }
+.av-mat-tab span { font-size: 7px; letter-spacing: 0.04em; color: var(--text-dimmer); text-transform: uppercase; text-align: center; line-height: 1.2; }
+.av-mat-tab:hover { background: rgba(255,255,255,0.05); }
+.av-mat-tab.active { border-color: var(--gold); background: var(--gold-dim); }
+.av-mat-tab.active i, .av-mat-tab.active span { color: var(--gold); }
+.av-mat-grid { grid-template-columns: 1fr 1fr; gap: 5px; }
+.av-mat-palette { display: none; }
+.av-mat-palette.active { display: grid; }
+.av-mat { border-radius: 3px; overflow: hidden; cursor: pointer; border: 1px solid transparent; transition: border-color 0.15s; }
+.av-mat.active { border-color: var(--gold); }
+.av-mat:hover:not(.active) { border-color: var(--border-hover); }
+.av-mat-color { height: 30px; }
+.av-mat-label { font-size: 7.5px; padding: 3px 5px; letter-spacing: 0.05em; color: var(--text-dim); background: rgba(255,255,255,0.03); }
+
+.av-info-row { display: flex; justify-content: space-between; padding: 5px 0; font-size: 9px; color: var(--text-dimmer); letter-spacing: 0.04em; border-bottom: 0.5px solid rgba(255,255,255,0.03); }
+.av-info-row:last-child { border-bottom: none; }
+.av-info-val { color: var(--text-dim); }
+
+.av-stat { font-size: 9px; letter-spacing: 0.07em; color: var(--text-dimmer); text-transform: uppercase; display: flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0; }
+.av-stat b { color: var(--text-dim); font-weight: 400; }
+.av-ssep { width: 0.5px; height: 12px; background: var(--border); flex-shrink: 0; }
+.av-fps { font-size: 9px; padding: 2px 8px; border: 0.5px solid rgba(74,153,100,0.4); border-radius: 2px; color: #4a9; letter-spacing: 0.06em; flex-shrink: 0; }
+.av-fps.bad { border-color: rgba(180,80,60,0.4); color: #b85c4a; }
+
+.av-session-sep { opacity: 0.35; margin: 0 1px; }
+#av-session-time { font-variant-numeric: tabular-nums; }
+#av-session-time.warn { color: var(--gold); }
+#av-session-time.critical { color: #c45c4a; animation: av-tod-pulse 0.6s ease-in-out infinite; }
+#av-hitch-wrap i { font-size: 11px; }
+#av-hitch-wrap.flash { animation: av-hitch-flash 0.6s ease-out; }
+@keyframes av-hitch-flash { 0% { color: #c45c4a; } 100% { color: var(--text-dimmer); } }
+
+/* ── CONTROL GATE — blocks native camera drag + all avCmd for non-controllers ── */
+.av-controlgate {
+  position: fixed;
+  top: var(--top-h); left: 0; right: 0; bottom: var(--bottom-h);
+  z-index: 25;
+  pointer-events: none;
+  display: flex; align-items: flex-end; justify-content: center;
+  padding-bottom: 24px;
+}
+.av-controlgate.active { pointer-events: all; }
+.av-controlgate-pill {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 14px;
+  border-radius: 99px;
+  background: rgba(8,8,7,0.85);
+  border: 0.5px solid var(--border-hover);
+  backdrop-filter: blur(10px);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase;
+  opacity: 0; transform: translateY(6px);
+  transition: opacity 0.25s ease, transform 0.25s ease;
+  pointer-events: all;
+}
+.av-controlgate.active .av-controlgate-pill { opacity: 1; transform: translateY(0); }
+.av-controlgate-pill i { color: var(--text-dimmer); font-size: 13px; }
+.av-controlgate-hand {
+  display: flex; align-items: center; gap: 5px;
+  padding: 5px 10px;
+  border-radius: 99px;
+  border: 0.5px solid var(--gold);
+  background: var(--gold-dim);
+  color: var(--gold);
+  font-family: var(--mono); font-size: 9px; letter-spacing: 0.08em; text-transform: uppercase;
+  cursor: pointer;
+}
+.av-controlgate-hand.active { background: var(--gold); color: var(--bg); }
+.av-controlgate-hand.nudge { animation: av-hitch-flash 0.5s ease-out; }
+
+/* ── HAND QUEUE — visible only to whoever currently has control ── */
+.av-handqueue {
+  position: fixed;
+  top: calc(var(--top-h) + 10px); right: 14px;
+  z-index: 26;
+  width: 180px;
+  background: rgba(10,10,9,0.94);
+  border: 0.5px solid var(--border-hover);
+  border-radius: 8px;
+  backdrop-filter: blur(12px);
+  overflow: hidden;
+  font-family: var(--mono);
+}
+.av-hq-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; font-size: 10px; color: var(--text-dim); border-bottom: 0.5px solid var(--border); }
+.av-hq-row:last-child { border-bottom: none; }
+.av-hq-row button {
+  font-family: var(--mono); font-size: 8.5px; letter-spacing: 0.06em; text-transform: uppercase;
+  padding: 4px 8px; border-radius: 4px;
+  border: 0.5px solid var(--gold); background: var(--gold-dim); color: var(--gold);
+  cursor: pointer;
+}
+
+.av-vpinfo { position: fixed; bottom: calc(var(--bottom-h) + 14px); right: 14px; text-align: right; z-index: 21; pointer-events: none; }
+.av-vpinfo span { display: block; font-size: 9px; color: var(--text-dimmer); letter-spacing: 0.06em; font-family: var(--mono); }
+
+/* Fix black bars — use cover instead of fill for iOS compatibility */
+#streamingVideo {
+  object-fit: cover !important;
+  -webkit-transform: translateZ(0); /* Force GPU compositing on iOS */
+  transform: translateZ(0);
+}
+
+/* Joystick */
+.av-joystick-wrap {
+  position: fixed;
+  bottom: calc(var(--bottom-h) + 24px);
+  left: 24px;
+  z-index: 21;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: all;
+}
+.av-joystick-wrap.visible { display: flex; }
+.av-joystick {
+  width: 100px; height: 100px;
+  border-radius: 50%;
+  background: rgba(8,8,7,0.75);
+  border: 0.5px solid var(--border-hover);
+  position: relative;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  touch-action: none;
+}
+.av-joystick-thumb {
+  width: 36px; height: 36px;
+  border-radius: 50%;
+  background: rgba(200,169,110,0.3);
+  border: 0.5px solid var(--gold);
+  position: absolute;
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  transition: transform 0.05s;
+}
+.av-joystick-label {
+  font-size: 8px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-dimmer);
+  font-family: var(--mono);
+}
+
+/* ── FLOATING HUB + RADIAL MENU ──────────────────────────────── */
+.av-hub-wrap {
+  position: fixed;
+  z-index: 30;
+  width: 52px;
+  height: 52px;
+  touch-action: none;
+}
+.av-hub-btn {
+  position: absolute;
+  inset: 0;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: rgba(8,8,7,0.85);
+  border: 0.5px solid var(--border-hover);
+  backdrop-filter: blur(10px);
+  color: var(--gold);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  cursor: grab;
+  box-shadow: 0 4px 18px rgba(0,0,0,0.4);
+  transition: transform 0.25s cubic-bezier(.2,.9,.3,1.3), background 0.2s;
+  z-index: 2;
+}
+.av-hub-btn:active { cursor: grabbing; }
+.av-hub-wrap.open .av-hub-btn { transform: rotate(45deg); background: rgba(200,169,110,0.18); border-color: var(--gold); }
+
+.av-radial {
+  position: absolute;
+  left: 50%; top: 50%;
+  width: 0; height: 0;
+  pointer-events: none;
+}
+.av-radial-btn {
+  position: absolute;
+  width: 42px; height: 42px;
+  border-radius: 50%;
+  background: rgba(15,15,13,0.92);
+  border: 0.5px solid var(--border-hover);
+  backdrop-filter: blur(10px);
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.35);
+  left: 50%; top: 50%;
+  transform: translate(-50%, -50%) scale(0);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 0.3s cubic-bezier(.34,1.4,.64,1), opacity 0.25s, background 0.15s, border-color 0.15s;
+}
+.av-radial-btn:hover { background: var(--gold-dim); border-color: var(--gold); color: var(--gold); }
+
+/* Open state — ring positions (4 buttons at N, E, S, W-ish spread) */
+.av-hub-wrap.open .av-radial-btn {
+  opacity: 1;
+  pointer-events: all;
+  transform: translate(-50%, -50%) translate(var(--rx), var(--ry)) scale(1);
+}
+/* 6 buttons evenly spaced around the ring (60° apart), radius 80px */
+.av-radial-btn[data-pos="top"]         { --rx: 0px;     --ry: -80px;  transition-delay: 0ms; }
+.av-radial-btn[data-pos="topright"]    { --rx: 69px;    --ry: -40px;  transition-delay: 30ms; }
+.av-radial-btn[data-pos="right"]       { --rx: 69px;    --ry: 40px;   transition-delay: 60ms; }
+.av-radial-btn[data-pos="bottomright"] { --rx: 0px;      --ry: 80px;  transition-delay: 90ms; }
+.av-radial-btn[data-pos="bottom"]      { --rx: -69px;   --ry: 40px;   transition-delay: 120ms; }
+.av-radial-btn[data-pos="joystick"]    { --rx: -69px;   --ry: -40px;  transition-delay: 150ms; }
+
+/* Staggered closing — ease-in, accelerating, sequential per icon */
+.av-hub-wrap.closing .av-radial-btn {
+  transition: transform 0.32s cubic-bezier(.55,0,1,.45), opacity 0.32s cubic-bezier(.55,0,1,.45);
+  transform: translate(-50%, -50%) translate(var(--rx), var(--ry)) scale(0);
+  opacity: 0;
+}
+.av-hub-wrap.closing .av-radial-btn[data-pos="top"]         { transition-delay: 0ms; }
+.av-hub-wrap.closing .av-radial-btn[data-pos="topright"]    { transition-delay: 50ms; }
+.av-hub-wrap.closing .av-radial-btn[data-pos="right"]       { transition-delay: 100ms; }
+.av-hub-wrap.closing .av-radial-btn[data-pos="bottomright"] { transition-delay: 150ms; }
+.av-hub-wrap.closing .av-radial-btn[data-pos="bottom"]      { transition-delay: 200ms; }
+.av-hub-wrap.closing .av-radial-btn[data-pos="joystick"]    { transition-delay: 250ms; }
+.av-hub-wrap.closing .av-hub-btn { transition-delay: 330ms; }
+
+/* ── FLOATING MATERIALS POPUP ─────────────────────────────────── */
+.av-matpop {
+  position: fixed;
+  left: 50%; top: 50%;
+  transform: translate(-50%, -50%) scale(0.92);
+  width: 196px;
+  z-index: 40;
+  background: rgba(10,10,9,0.94);
+  border: 0.5px solid var(--border-hover);
+  border-radius: 10px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s, transform 0.2s;
+  overflow: hidden;
+}
+.av-matpop.open { opacity: 1; pointer-events: all; transform: translate(-50%, -50%) scale(1); }
+.av-matpop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 10px;
+  border-bottom: 0.5px solid var(--border);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  cursor: grab;
+  user-select: none;
+  background: rgba(255,255,255,0.02);
+}
+.av-matpop-head:active { cursor: grabbing; }
+.av-matpop-close {
+  width: 18px; height: 18px;
+  border-radius: 4px;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--text-dimmer);
+  background: transparent;
+  transition: background 0.15s, color 0.15s;
+}
+.av-matpop-close:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+.av-matpop-body { padding: 10px; }
+
+.av-matpop .av-mat-tabs { display: flex; gap: 3px; margin-bottom: 8px; }
+.av-matpop .av-mat-tab { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 2px; border-radius: 4px; cursor: pointer; border: 1px solid transparent; background: rgba(255,255,255,0.02); transition: all 0.15s; }
+.av-matpop .av-mat-tab i { font-size: 13px; color: var(--text-dimmer); transition: color 0.15s; }
+.av-matpop .av-mat-tab span { font-size: 6.5px; letter-spacing: 0.03em; color: var(--text-dimmer); text-transform: uppercase; }
+.av-matpop .av-mat-tab.active { border-color: var(--gold); background: var(--gold-dim); }
+.av-matpop .av-mat-tab.active i, .av-matpop .av-mat-tab.active span { color: var(--gold); }
+
+.av-matpop .av-mat-grid { grid-template-columns: repeat(2, 1fr); gap: 5px; }
+.av-matpop .av-mat-palette { display: none; }
+.av-matpop .av-mat-palette.active { display: grid; }
+.av-matpop .av-mat { border-radius: 4px; overflow: hidden; cursor: pointer; border: 1px solid transparent; aspect-ratio: 1/1; position: relative; }
+.av-matpop .av-mat.active { border-color: var(--gold); }
+.av-matpop .av-mat:hover:not(.active) { border-color: var(--border-hover); }
+.av-matpop .av-mat-color { position: absolute; inset: 0; }
+.av-matpop .av-mat-label {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  font-size: 6.5px; padding: 3px 4px;
+  letter-spacing: 0.03em; color: #fff;
+  background: linear-gradient(to top, rgba(0,0,0,0.7), transparent);
+}
+
+/* ── FLOATING VIEWS POPUP — draggable, like materials popup ───── */
+.av-viewspop {
+  position: fixed;
+  left: 50%; top: 50%;
+  transform: translate(-50%, -50%) scale(0.92);
+  width: 220px;
+  z-index: 40;
+  background: rgba(10,10,9,0.94);
+  border: 0.5px solid var(--border-hover);
+  border-radius: 10px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s, transform 0.2s;
+  overflow: hidden;
+}
+.av-viewspop.open { opacity: 1; pointer-events: all; transform: translate(-50%, -50%) scale(1); }
+.av-viewspop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 10px;
+  border-bottom: 0.5px solid var(--border);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  cursor: grab;
+  user-select: none;
+  background: rgba(255,255,255,0.02);
+}
+.av-viewspop-head:active { cursor: grabbing; }
+.av-viewspop-close {
+  width: 18px; height: 18px;
+  border-radius: 4px;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--text-dimmer);
+  background: transparent;
+  transition: background 0.15s, color 0.15s;
+}
+.av-viewspop-close:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+.av-viewspop-body { padding: 12px; max-height: 60vh; overflow-y: auto; scrollbar-width: none; }
+.av-viewspop-body::-webkit-scrollbar { display: none; }
+.av-vp-label { font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--gold); margin: 12px 0 6px; }
+.av-vp-label:first-child { margin-top: 0; }
+.av-room-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+.av-room { font-size: 9px; letter-spacing: 0.06em; text-transform: uppercase; padding: 6px 10px; background: rgba(255,255,255,0.03); border: 0.5px solid var(--border); border-radius: 3px; cursor: pointer; color: var(--text-dim); transition: all 0.15s; white-space: nowrap; font-family: var(--mono); }
+.av-room:hover { color: var(--text); border-color: var(--border-hover); }
+.av-room.active { color: var(--gold); border-color: rgba(200,169,110,0.35); background: var(--gold-dim); }
+.av-view-list { display: flex; flex-direction: column; gap: 3px; }
+.av-view { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 3px; cursor: pointer; font-size: 10px; color: var(--text-dim); letter-spacing: 0.04em; border: 0.5px solid transparent; transition: all 0.15s; }
+.av-view:hover { background: rgba(255,255,255,0.04); }
+.av-view.active { color: var(--gold); background: var(--gold-dim); border-color: rgba(200,169,110,0.2); }
+.av-vdot { width: 5px; height: 5px; border-radius: 50%; background: var(--text-dimmer); flex-shrink: 0; }
+.av-view.active .av-vdot { background: var(--gold); }
+
+/* ── FLOATING SUN POPUP — fixed center-bottom, not draggable ───── */
+.av-sunpop {
+  position: fixed;
+  left: 50%;
+  bottom: 90px;
+  transform: translateX(-50%) translateY(12px) scale(0.94);
+  width: 280px;
+  z-index: 40;
+  background: rgba(10,10,9,0.94);
+  border: 0.5px solid var(--border-hover);
+  border-radius: 10px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s, transform 0.2s;
+  overflow: hidden;
+}
+.av-sunpop.open {
+  opacity: 1;
+  pointer-events: all;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+.av-sunpop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-bottom: 0.5px solid var(--border);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  user-select: none;
+  background: rgba(255,255,255,0.02);
+}
+.av-sunpop-close {
+  width: 18px; height: 18px;
+  border-radius: 4px;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--text-dimmer);
+  background: transparent;
+  transition: background 0.15s, color 0.15s;
+}
+.av-sunpop-close:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+.av-sunpop-body { padding: 14px 16px 16px; }
+
+/* ── FIRST-TIME ONBOARDING ──────────────────────────────────────── */
+.av-onb-pulse {
+  display: none;
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  pointer-events: none;
+}
+.av-onb-pulse::before,
+.av-onb-pulse::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--gold);
+  opacity: 0;
+  animation: av-onb-ring 2.2s ease-out infinite;
+}
+.av-onb-pulse::after { animation-delay: 1.1s; }
+@keyframes av-onb-ring {
+  0%   { transform: scale(0.85); opacity: 0.7; }
+  70%  { opacity: 0; }
+  100% { transform: scale(1.6); opacity: 0; }
+}
+
+.av-onb-tip {
+  position: fixed;
+  z-index: 50;
+  max-width: 180px;
+  background: rgba(10,10,9,0.95);
+  border: 0.5px solid var(--gold-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--text-dim);
+  opacity: 0;
+  transform: translateY(6px) scale(0.96);
+  transition: opacity 0.35s ease, transform 0.35s ease;
+  pointer-events: none;
+  box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+}
+.av-onb-tip.visible { opacity: 1; transform: translateY(0) scale(1); pointer-events: all; }
+.av-onb-tip b { color: var(--gold); font-weight: 400; display: block; margin-bottom: 3px; font-size: 11px; letter-spacing: 0.03em; }
+.av-onb-tip-arrow {
+  position: absolute;
+  width: 8px; height: 8px;
+  background: rgba(10,10,9,0.95);
+  border: 0.5px solid var(--gold-border);
+  transform: rotate(45deg);
+}
+.av-onb-tip[data-arrow="left"] .av-onb-tip-arrow { left: -4px; top: 50%; margin-top: -4px; border-right: none; border-top: none; }
+.av-onb-tip[data-arrow="bottom"] .av-onb-tip-arrow { bottom: -4px; left: 50%; margin-left: -4px; border-left: none; border-top: none; }
+.av-onb-tip-skip {
+  display: block;
+  margin-top: 8px;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dimmer);
+  cursor: pointer;
+  text-align: right;
+}
+.av-onb-tip-skip:hover { color: var(--text-dim); }
+
+.av-onb-dim {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  background: rgba(0,0,0,0.35);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+}
+.av-onb-dim.visible { opacity: 1; pointer-events: all; }
+`;
+document.head.appendChild(style);
+
+// ── HTML ─────────────────────────────────────────────────────
+const shell = document.createElement('div');
+shell.innerHTML = `
+<div class="av-shell">
+  <header class="av-topbar">
+    <div class="av-logo">ArchViz</div>
+    <div class="av-proj">Residência · Live Preview</div>
+    <div class="av-gap"></div>
+    <div class="av-status"><div class="av-dot"></div><span>Live</span><span class="av-session-sep">·</span><span id="av-session-time">15:00</span></div>
+  </header>
+
+  <footer class="av-bottombar">
+    <button class="av-tool active" title="Orbit"><i class="ti ti-rotate-3d"></i></button>
+    <div class="av-bsep"></div>
+    <button class="av-mode active" onclick="avSetMode(this)">Explore</button>
+    <button class="av-mode" onclick="avSetMode(this)">Tour</button>
+    <button class="av-mode" onclick="avSetMode(this)">Measure</button>
+    <div class="av-bsep"></div>
+    <button class="av-tool" title="Reset Camera" onclick="avCmd('cam_reset')"><i class="ti ti-home"></i></button>
+    <button class="av-tool" title="Top View" onclick="avCmd('cam_top')"><i class="ti ti-box-align-top"></i></button>
+    <button class="av-tool" title="Front View" onclick="avCmd('cam_front')"><i class="ti ti-square"></i></button>
+    <button class="av-tool" title="Perspective" onclick="avCmd('cam_persp')"><i class="ti ti-3d-cube-sphere"></i></button>
+    <div class="av-bgap"></div>
+    <div class="av-stat">Room <b id="av-stat-room">Living Room</b></div>
+    <div class="av-ssep"></div>
+    <div class="av-stat">View <b id="av-stat-view">Entry Sequence</b></div>
+    <div class="av-ssep"></div>
+    <div class="av-stat">Viewers <b id="av-stat-viewers">1</b></div>
+    <div class="av-bsep"></div>
+    <div class="av-fps" id="av-fps">— FPS</div>
+    <div class="av-bsep"></div>
+    <div class="av-stat" id="av-hitch-wrap" title="Stream hitches this session"><i class="ti ti-activity-heartbeat"></i><b id="av-hitch-count">0</b></div>
+    <div class="av-bsep"></div>
+    <button class="av-tool" id="av-release-btn" title="Hand control back to host" style="display:none" onclick="avReleaseControl()"><i class="ti ti-steering-wheel-2"></i></button>
+    <button class="av-tool" title="PS Settings" onclick="avPSSettings()"><i class="ti ti-settings"></i></button>
+    <button class="av-tool" title="Share" onclick="avShare(this)"><i class="ti ti-share"></i></button>
+  </footer>
+
+  <!-- LEFT PANEL — disabled for now, kept for future use
+  <aside class="av-panel">
+    <div class="av-section">
+      <div class="av-slabel">Saved Views</div>
+      <div class="av-view-list">
+        <div class="av-view active" onclick="avView(this,'entry')"><div class="av-vdot"></div>Entry Sequence</div>
+        <div class="av-view" onclick="avView(this,'living_garden')"><div class="av-vdot"></div>Living → Garden</div>
+        <div class="av-view" onclick="avView(this,'kitchen_overview')"><div class="av-vdot"></div>Kitchen Overview</div>
+        <div class="av-view" onclick="avView(this,'master_balcony')"><div class="av-vdot"></div>Master Balcony</div>
+        <div class="av-view" onclick="avView(this,'aerial_nw')"><div class="av-vdot"></div>Aerial NW</div>
+      </div>
+    </div>
+    <div class="av-section">
+      <div class="av-slabel">Project Info</div>
+      <div class="av-info-row"><span>Area</span><span class="av-info-val">420 m²</span></div>
+      <div class="av-info-row"><span>Levels</span><span class="av-info-val">2 + Roof</span></div>
+      <div class="av-info-row"><span>Architect</span><span class="av-info-val">Studio N</span></div>
+      <div class="av-info-row"><span>Engine</span><span class="av-info-val">UE 5.7</span></div>
+    </div>
+  </aside>
+  -->
+</div>
+
+<!-- Floating room/camera chips — disabled, consolidated into bottom strip + Views popup
+<div class="av-rooms">
+  <div class="av-room active" onclick="avRoom(this,'living_room')">Living Room</div>
+  <div class="av-room" onclick="avRoom(this,'kitchen')">Kitchen</div>
+  <div class="av-room" onclick="avRoom(this,'master_suite')">Master Suite</div>
+  <div class="av-room" onclick="avRoom(this,'library')">Library</div>
+  <div class="av-room" onclick="avRoom(this,'garden')">Garden</div>
+</div>
+
+<div class="av-cams">
+  <button class="av-cam" title="Reset" onclick="avCmd('cam_reset')"><i class="ti ti-home"></i></button>
+  <button class="av-cam" title="Top" onclick="avCmd('cam_top')"><i class="ti ti-box-align-top"></i></button>
+  <button class="av-cam" title="Front" onclick="avCmd('cam_front')"><i class="ti ti-square"></i></button>
+  <button class="av-cam" title="Persp" onclick="avCmd('cam_persp')"><i class="ti ti-3d-cube-sphere"></i></button>
+</div>
+-->
+
+<div class="av-vpinfo">
+  <span>1920 × 1080</span>
+  <span>FOV 75°</span>
+</div>
+
+<div class="av-controlgate" id="av-controlgate">
+  <div class="av-controlgate-pill">
+    <i class="ti ti-lock"></i>
+    <span id="av-controlgate-label"></span>
+    <button class="av-controlgate-hand" id="av-raisehand-btn" onclick="avToggleRaiseHand()"><i class="ti ti-hand-stop"></i> Raise Hand</button>
+  </div>
+</div>
+
+<div class="av-handqueue" id="av-handqueue" style="display:none"></div>
+
+<div class="av-hub-wrap" id="av-hub-wrap" style="right: 110px; top: 50%;">
+  <div class="av-radial" id="av-radial">
+    <button class="av-radial-btn av-radial-screenshot" data-pos="top" title="Screenshot" onclick="avRadialAction('screenshot')"><i class="ti ti-camera"></i></button>
+    <button class="av-radial-btn av-radial-sun" data-pos="topright" title="Time of Day" onclick="avRadialAction('sun')"><i class="ti ti-sun"></i></button>
+    <button class="av-radial-btn av-radial-fullscreen" data-pos="right" title="Fullscreen" onclick="avRadialAction('fullscreen')"><i class="ti ti-maximize"></i></button>
+    <button class="av-radial-btn av-radial-views" data-pos="bottomright" title="Saved Views" onclick="avRadialAction('views')"><i class="ti ti-list"></i></button>
+    <button class="av-radial-btn av-radial-materials" data-pos="bottom" title="Edit Materials" onclick="avRadialAction('materials')"><i class="ti ti-palette"></i></button>
+    <button class="av-radial-btn av-radial-joystick" data-pos="joystick" title="Toggle Joystick" onclick="avRadialAction('joystick')"><i class="ti ti-steering-wheel"></i></button>
+  </div>
+  <button class="av-hub-btn" id="av-hub-btn" title="Quick Actions">
+    <i class="ti ti-plus" id="av-hub-icon"></i>
+  </button>
+  <div class="av-onb-pulse" id="av-onb-pulse-hub"></div>
+</div>
+
+<div class="av-matpop" id="av-matpop">
+  <div class="av-matpop-head" id="av-matpop-head">
+    <span>Edit Materials</span>
+    <button class="av-matpop-close" onclick="avCloseMatPop()"><i class="ti ti-x"></i></button>
+  </div>
+  <div class="av-matpop-body">
+    <div class="av-mat-tabs">
+      <div class="av-mat-tab active" onclick="avMatTab(this,'main_wall')" title="Main Wall">
+        <i class="ti ti-cube"></i><span>Wall</span>
+      </div>
+      <div class="av-mat-tab" onclick="avMatTab(this,'secondary_wall')" title="Secondary Wall">
+        <i class="ti ti-layout-board-split"></i><span>Accent</span>
+      </div>
+      <div class="av-mat-tab" onclick="avMatTab(this,'facade')" title="Facade Details">
+        <i class="ti ti-building-castle"></i><span>Facade</span>
+      </div>
+      <div class="av-mat-tab" onclick="avMatTab(this,'glass')" title="Glass Type">
+        <i class="ti ti-glass"></i><span>Glass</span>
+      </div>
+    </div>
+
+    <div class="av-mat-grid av-mat-palette active" data-category="main_wall">
+      <div class="av-mat active" onclick="avMat(this,'mat_main_wall_0')"><div class="av-mat-color" style="background:linear-gradient(135deg,#d8d0c4,#bfb8ac)"></div><div class="av-mat-label">Concrete</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_main_wall_1')"><div class="av-mat-color" style="background:linear-gradient(135deg,#d4c4a8,#b8a87e)"></div><div class="av-mat-label">Travertine</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_main_wall_2')"><div class="av-mat-color" style="background:linear-gradient(135deg,#4a3c2e,#3a2e22)"></div><div class="av-mat-label">Walnut</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_main_wall_3')"><div class="av-mat-color" style="background:linear-gradient(135deg,#f0ece6,#d8d2ca)"></div><div class="av-mat-label">Marble</div></div>
+    </div>
+
+    <div class="av-mat-grid av-mat-palette" data-category="secondary_wall">
+      <div class="av-mat active" onclick="avMat(this,'mat_secondary_wall_0')"><div class="av-mat-color" style="background:linear-gradient(135deg,#c0c0c0,#909090)"></div><div class="av-mat-label">Steel</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_secondary_wall_1')"><div class="av-mat-color" style="background:linear-gradient(135deg,#c8a86a,#a88848)"></div><div class="av-mat-label">Oak</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_secondary_wall_2')"><div class="av-mat-color" style="background:linear-gradient(135deg,#2a2a2a,#1a1a1a)"></div><div class="av-mat-label">Black Slate</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_secondary_wall_3')"><div class="av-mat-color" style="background:linear-gradient(135deg,#e8e0d0,#d0c4ac)"></div><div class="av-mat-label">Limestone</div></div>
+    </div>
+
+    <div class="av-mat-grid av-mat-palette" data-category="facade">
+      <div class="av-mat active" onclick="avMat(this,'mat_facade_0')"><div class="av-mat-color" style="background:linear-gradient(135deg,#9c9c94,#7a7a72)"></div><div class="av-mat-label">Stucco</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_facade_1')"><div class="av-mat-color" style="background:linear-gradient(135deg,#5a4a3a,#3e3226)"></div><div class="av-mat-label">Cedar</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_facade_2')"><div class="av-mat-color" style="background:linear-gradient(135deg,#b8b0a4,#988e80)"></div><div class="av-mat-label">Stone</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_facade_3')"><div class="av-mat-color" style="background:linear-gradient(135deg,#3a3a3c,#26262a)"></div><div class="av-mat-label">Anthracite</div></div>
+    </div>
+
+    <div class="av-mat-grid av-mat-palette" data-category="glass">
+      <div class="av-mat active" onclick="avMat(this,'mat_glass_0')"><div class="av-mat-color" style="background:linear-gradient(135deg,rgba(200,220,230,0.4),rgba(160,180,195,0.5))"></div><div class="av-mat-label">Clear</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_glass_1')"><div class="av-mat-color" style="background:linear-gradient(135deg,rgba(90,110,125,0.7),rgba(50,65,78,0.8))"></div><div class="av-mat-label">Tinted</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_glass_2')"><div class="av-mat-color" style="background:linear-gradient(135deg,rgba(220,225,210,0.5),rgba(195,200,180,0.6))"></div><div class="av-mat-label">Frosted</div></div>
+      <div class="av-mat" onclick="avMat(this,'mat_glass_3')"><div class="av-mat-color" style="background:linear-gradient(135deg,rgba(140,160,200,0.45),rgba(95,115,160,0.55))"></div><div class="av-mat-label">Low-E</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="av-viewspop" id="av-viewspop">
+  <div class="av-viewspop-head" id="av-viewspop-head">
+    <span>Views &amp; Rooms</span>
+    <button class="av-viewspop-close" onclick="avCloseViewsPop()"><i class="ti ti-x"></i></button>
+  </div>
+  <div class="av-viewspop-body">
+    <div class="av-vp-label">Rooms</div>
+    <div class="av-room-grid">
+      <div class="av-room active" onclick="avRoom(this,'living_room')">Living Room</div>
+      <div class="av-room" onclick="avRoom(this,'kitchen')">Kitchen</div>
+      <div class="av-room" onclick="avRoom(this,'master_suite')">Master Suite</div>
+      <div class="av-room" onclick="avRoom(this,'library')">Library</div>
+      <div class="av-room" onclick="avRoom(this,'garden')">Garden</div>
+    </div>
+    <div class="av-vp-label">Saved Views</div>
+    <div class="av-view-list">
+      <div class="av-view active" onclick="avView(this,'entry')"><div class="av-vdot"></div>Entry Sequence</div>
+      <div class="av-view" onclick="avView(this,'living_garden')"><div class="av-vdot"></div>Living → Garden</div>
+      <div class="av-view" onclick="avView(this,'kitchen_overview')"><div class="av-vdot"></div>Kitchen Overview</div>
+      <div class="av-view" onclick="avView(this,'master_balcony')"><div class="av-vdot"></div>Master Balcony</div>
+      <div class="av-view" onclick="avView(this,'aerial_nw')"><div class="av-vdot"></div>Aerial NW</div>
+    </div>
+  </div>
+</div>
+
+<div class="av-sunpop" id="av-sunpop">
+  <div class="av-sunpop-head">
+    <span>Time of Day</span>
+    <button class="av-sunpop-close" onclick="avCloseSunPop()"><i class="ti ti-x"></i></button>
+  </div>
+  <div class="av-sunpop-body">
+    <div class="av-tod-time" id="av-tod-time">14:00 — Afternoon</div>
+    <div class="av-tod-track" id="av-tod-track">
+      <div class="av-tod-fill" id="av-tod-fill" style="width:50%"></div>
+      <div class="av-tod-thumb" id="av-tod-thumb" style="left:50%"></div>
+    </div>
+    <div class="av-tod-labels"><span>Dawn</span><span>Noon</span><span>Dusk</span><span>Night</span></div>
+  </div>
+</div>
+
+<div class="av-joystick-wrap" id="av-joystick-wrap">
+  <div class="av-joystick" id="av-joystick">
+    <div class="av-joystick-thumb" id="av-joystick-thumb"></div>
+    <div class="av-onb-pulse" id="av-onb-pulse-joystick"></div>
+  </div>
+  <div class="av-joystick-label">Move</div>
+</div>
+
+<div class="av-onb-dim" id="av-onb-dim"></div>
+<div class="av-onb-tip" id="av-onb-tip-hub" data-arrow="left">
+  <div class="av-onb-tip-arrow"></div>
+  <b>Menú rápido</b>
+  Toca este botón para acceder a cámara, materiales, sol y más.
+  <span class="av-onb-tip-skip" onclick="avOnboardingSkip()">Entendido</span>
+</div>
+<div class="av-onb-tip" id="av-onb-tip-joystick" data-arrow="bottom">
+  <div class="av-onb-tip-arrow"></div>
+  <b>Muévete</b>
+  Arrastra este joystick para caminar por el espacio.
+  <span class="av-onb-tip-skip" onclick="avOnboardingSkip()">Entendido</span>
+</div>
+`;
+document.body.appendChild(shell);
+
+// ── JS ───────────────────────────────────────────────────────
+window.avSetMode = el => { document.querySelectorAll('.av-mode').forEach(t => t.classList.remove('active')); el.classList.add('active'); };
+window.avRoom = (el, id) => { document.querySelectorAll('.av-room').forEach(c => c.classList.remove('active')); el.classList.add('active'); document.getElementById('av-stat-room').textContent = el.textContent; avCmd('room_' + id); };
+window.avMatTab = (el, category) => {
+  document.querySelectorAll('.av-mat-tab').forEach(t => t.classList.remove('active'));
+  el.classList.add('active');
+  document.querySelectorAll('.av-mat-palette').forEach(p => p.classList.remove('active'));
+  const target = document.querySelector('.av-mat-palette[data-category="' + category + '"]');
+  if (target) target.classList.add('active');
+};
+window.avMat = (el, id) => {
+  const palette = el.closest('.av-mat-palette');
+  (palette || document).querySelectorAll('.av-mat').forEach(s => s.classList.remove('active'));
+  el.classList.add('active');
+  avCmd(id);
+};
+window.avView = (el, id) => { document.querySelectorAll('.av-view').forEach(v => v.classList.remove('active')); el.classList.add('active'); document.getElementById('av-stat-view').textContent = el.textContent.trim(); avCmd('view_' + id); };
+
+// Time of day
+// Mapped to pitch range -185 to 5 (-90 = noon at slider 0.5)
+const todLabels = [
+  [0,    '05:00 — Dawn'],
+  [0.08, '06:00 — Sunrise'],
+  [0.18, '08:00 — Morning'],
+  [0.34, '10:00 — Late Morning'],
+  [0.5,  '12:00 — Midday'],
+  [0.63, '14:00 — Afternoon'],
+  [0.74, '16:00 — Late Afternoon'],
+  [0.84, '18:00 — Golden Hour'],
+  [0.92, '19:30 — Dusk'],
+  [0.97, '21:00 — Night'],
+];
+const getTodLabel = p => { let l = todLabels[0][1]; for (const [v,n] of todLabels) { if (p >= v) l = n; } return l; };
+let avDragging = false;
+
+// Throttle engine-bound tod_ sends — dragging fires 60-120+ mousemove/touchmove
+// events/sec, and each one was kicking a full Lumen GI re-trace on the engine
+// side. That flood, not any single relight, is what read as "lag" when moving
+// the sun. The slider itself still tracks the pointer at full rate (pure local
+// CSS/text update); only the actual command to the engine is capped, with the
+// final value always flushed on release so the committed angle is never stale.
+const TOD_SEND_INTERVAL_MS = 120;
+let avTodLastSend = 0;
+let avTodPendingPct = null;
+let avTodSendTimer = null;
+
+function avSendTod(pct) {
+  avCmd('tod_' + pct.toFixed(3));
+  avTodLastSend = performance.now();
+  avShowTodSettling();
+}
+
+function avTodFlush() {
+  clearTimeout(avTodSendTimer);
+  avTodSendTimer = null;
+  if (avTodPendingPct !== null) {
+    avSendTod(avTodPendingPct);
+    avTodPendingPct = null;
+  }
+}
+
+// Subtle settling cue — the engine still takes a moment to reconverge Lumen GI
+// after a committed light change even with the flood gone, so give the eye
+// something intentional to read during that window instead of a raw stutter.
+let avTodSettleTimer = null;
+function avShowTodSettling() {
+  const el = document.getElementById('av-tod-time');
+  if (!el) return;
+  el.classList.add('settling');
+  clearTimeout(avTodSettleTimer);
+  avTodSettleTimer = setTimeout(() => el.classList.remove('settling'), 550);
+}
+
+const applyTod = pct => {
+  pct = Math.max(0, Math.min(1, pct));
+  document.getElementById('av-tod-fill').style.width = document.getElementById('av-tod-thumb').style.left = (pct * 100) + '%';
+  document.getElementById('av-tod-time').textContent = getTodLabel(pct);
+
+  const now = performance.now();
+  avTodPendingPct = pct;
+  if (now - avTodLastSend >= TOD_SEND_INTERVAL_MS) {
+    avSendTod(pct);
+    avTodPendingPct = null;
+  } else if (!avTodSendTimer) {
+    avTodSendTimer = setTimeout(() => { avTodSendTimer = null; avTodFlush(); }, TOD_SEND_INTERVAL_MS - (now - avTodLastSend));
+  }
+};
+const todTrack = () => document.getElementById('av-tod-track');
+document.addEventListener('mouseup', () => { avDragging = false; avTodFlush(); });
+document.addEventListener('touchend', () => { avDragging = false; avTodFlush(); });
+document.addEventListener('mousemove', e => { if (avDragging) { const t = todTrack(); applyTod((e.clientX - t.getBoundingClientRect().left) / t.offsetWidth); }});
+document.addEventListener('touchmove', e => { if (avDragging) { const t = todTrack(); applyTod((e.touches[0].clientX - t.getBoundingClientRect().left) / t.offsetWidth); }}, {passive:true});
+setTimeout(() => {
+  const t = todTrack();
+  if (t) {
+    t.addEventListener('mousedown', e => { avDragging = true; applyTod((e.clientX - t.getBoundingClientRect().left) / t.offsetWidth); });
+    t.addEventListener('touchstart', e => { avDragging = true; applyTod((e.touches[0].clientX - t.getBoundingClientRect().left) / t.offsetWidth); e.stopPropagation(); }, {passive:true});
+  }
+}, 500);
+
+// Utils
+window.avFullscreen = () => {
+  const icon = document.getElementById('av-fs-icon');
+  const psBtn = document.getElementById('fullscreenButton');
+
+  if (psBtn) {
+    // Delegate to Pixel Streaming's own fullscreen button — player.js already
+    // implements the correct iOS-compatible path (video.webkitEnterFullscreen
+    // on iOS, requestFullscreen elsewhere) so we don't need to reinvent it.
+    psBtn.click();
+    if (icon) {
+      const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+      icon.className = isFs ? 'ti ti-maximize' : 'ti ti-minimize';
+    }
+    return;
+  }
+
+  // Fallback if PS button isn't present for some reason
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen().catch(() => {});
+    if (icon) icon.className = 'ti ti-minimize';
+  } else {
+    document.exitFullscreen().catch(() => {});
+    if (icon) icon.className = 'ti ti-maximize';
+  }
+};
+window.avScreenshot = () => {
+  const v = document.querySelector('video'); if (!v) return;
+  const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0);
+  const a = document.createElement('a'); a.href = c.toDataURL('image/png'); a.download = 'archviz-' + Date.now() + '.png'; a.click();
+};
+window.avShare = btn => {
+  navigator.clipboard.writeText(location.href).then(() => {
+    const orig = btn.innerHTML; btn.innerHTML = '<i class="ti ti-check"></i>'; setTimeout(() => btn.innerHTML = orig, 1500);
+  });
+};
+window.avPSSettings = () => {
+  const btn = document.getElementById('settingsButton');
+  if (btn) { btn.style.display = 'flex'; btn.click(); }
+};
+
+// ── FLOATING HUB + RADIAL MENU ───────────────────────────────
+(function() {
+  const hubWrap = document.getElementById('av-hub-wrap');
+  const hubBtn  = document.getElementById('av-hub-btn');
+  if (!hubWrap || !hubBtn) return;
+
+  let isOpen = false;
+  let closeTimer = null;
+
+  function openMenu() {
+    if (isOpen) return;
+    isOpen = true;
+    hubWrap.classList.remove('closing');
+    hubWrap.classList.add('open');
+    hubBtn.querySelector('i').className = 'ti ti-x';
+  }
+
+  function closeMenu() {
+    if (!isOpen) return;
+    isOpen = false;
+    hubWrap.classList.remove('open');
+    hubWrap.classList.add('closing');
+    hubBtn.querySelector('i').className = 'ti ti-plus';
+    clearTimeout(closeTimer);
+    closeTimer = setTimeout(() => hubWrap.classList.remove('closing'), 600);
+  }
+
+  window.avRadialAction = (action) => {
+    closeMenu();
+    setTimeout(() => {
+      if (action === 'screenshot') window.avScreenshot();
+      else if (action === 'fullscreen') window.avFullscreen();
+      else if (action === 'materials') window.avOpenMatPop();
+      else if (action === 'sun') window.avOpenSunPop();
+      else if (action === 'views') window.avOpenViewsPop();
+      else if (action === 'joystick') window.avToggleJoystickVisible();
+    }, 80);
+  };
+
+  // ── Drag logic for the hub (tap to toggle, drag to move) ─────
+  let dragging = false, moved = false, sx = 0, sy = 0, ox = 0, oy = 0, downTime = 0;
+  const MOVE_THRESHOLD = 10;   // px — distance before a touch counts as a drag
+  const TAP_MAX_MS = 350;      // ms — max duration for a press to still count as a tap
+
+  function pointerDown(x, y) {
+    dragging = true; moved = false; downTime = Date.now();
+    const rect = hubWrap.getBoundingClientRect();
+    sx = x; sy = y;
+    ox = rect.left + rect.width / 2;
+    oy = rect.top + rect.height / 2;
+  }
+  function pointerMove(x, y) {
+    if (!dragging) return;
+    const dx = x - sx, dy = y - sy;
+    if (Math.abs(dx) > MOVE_THRESHOLD || Math.abs(dy) > MOVE_THRESHOLD) moved = true;
+    if (moved) {
+      if (isOpen) closeMenu();
+      const nx = ox + dx, ny = oy + dy;
+      const margin = 100; // hub radius (26) + ring radius (~80) + small buffer
+      hubWrap.style.left = Math.max(margin, Math.min(window.innerWidth - margin, nx)) + 'px';
+      hubWrap.style.top  = Math.max(margin, Math.min(window.innerHeight - margin, ny)) + 'px';
+    }
+  }
+  function pointerUp() {
+    if (!dragging) return;
+    dragging = false;
+    const elapsed = Date.now() - downTime;
+    // Treat as a tap if it didn't move past threshold, OR was a quick press regardless of tiny jitter
+    const isTap = !moved || elapsed < TAP_MAX_MS;
+    if (isTap) { isOpen ? closeMenu() : openMenu(); }
+  }
+
+  hubBtn.addEventListener('mousedown', e => { e.preventDefault(); pointerDown(e.clientX, e.clientY); });
+  document.addEventListener('mousemove', e => { if (dragging) pointerMove(e.clientX, e.clientY); });
+  document.addEventListener('mouseup', pointerUp);
+
+  hubBtn.addEventListener('touchstart', e => {
+    e.preventDefault();
+    e.stopPropagation();
+    pointerDown(e.touches[0].clientX, e.touches[0].clientY);
+  }, { passive: false });
+  document.addEventListener('touchmove', e => {
+    if (dragging) { pointerMove(e.touches[0].clientX, e.touches[0].clientY); }
+  }, { passive: true });
+  document.addEventListener('touchend', e => {
+    if (dragging) { e.preventDefault(); pointerUp(); }
+  }, { passive: false });
+})();
+
+// Re-clamp hub position on resize/rotate so the ring never clips off-screen
+window.addEventListener('resize', () => {
+  const wrap = document.getElementById('av-hub-wrap');
+  if (!wrap || !wrap.style.left) return; // still anchored via CSS right:, nothing to clamp
+  const margin = 100;
+  const rect = wrap.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  wrap.style.left = Math.max(margin, Math.min(window.innerWidth - margin, cx)) + 'px';
+  wrap.style.top  = Math.max(margin, Math.min(window.innerHeight - margin, cy)) + 'px';
+});
+
+// ── MATERIALS POPUP — open/close + draggable ─────────────────
+(function() {
+  const pop = document.getElementById('av-matpop');
+  const head = document.getElementById('av-matpop-head');
+  if (!pop || !head) return;
+
+  window.avOpenMatPop = () => { pop.classList.add('open'); };
+  window.avCloseMatPop = () => { pop.classList.remove('open'); };
+
+  let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+  function down(x, y) {
+    dragging = true;
+    const rect = pop.getBoundingClientRect();
+    sx = x; sy = y; ox = rect.left; oy = rect.top;
+    pop.style.transform = 'none';
+  }
+  function move(x, y) {
+    if (!dragging) return;
+    const nx = ox + (x - sx), ny = oy + (y - sy);
+    pop.style.left = nx + 'px';
+    pop.style.top = ny + 'px';
+  }
+  function up() { dragging = false; }
+
+  head.addEventListener('mousedown', e => { e.preventDefault(); down(e.clientX, e.clientY); });
+  document.addEventListener('mousemove', e => move(e.clientX, e.clientY));
+  document.addEventListener('mouseup', up);
+
+  head.addEventListener('touchstart', e => down(e.touches[0].clientX, e.touches[0].clientY), { passive: true });
+  document.addEventListener('touchmove', e => { if (dragging) move(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+  document.addEventListener('touchend', up);
+})();
+
+// ── VIEWS POPUP — open/close + draggable ──────────────────────
+(function() {
+  const pop = document.getElementById('av-viewspop');
+  const head = document.getElementById('av-viewspop-head');
+  if (!pop || !head) return;
+
+  window.avOpenViewsPop = () => { pop.classList.add('open'); };
+  window.avCloseViewsPop = () => { pop.classList.remove('open'); };
+
+  let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+  function down(x, y) {
+    dragging = true;
+    const rect = pop.getBoundingClientRect();
+    sx = x; sy = y; ox = rect.left; oy = rect.top;
+    pop.style.transform = 'none';
+  }
+  function move(x, y) {
+    if (!dragging) return;
+    const nx = ox + (x - sx), ny = oy + (y - sy);
+    pop.style.left = nx + 'px';
+    pop.style.top = ny + 'px';
+  }
+  function up() { dragging = false; }
+
+  head.addEventListener('mousedown', e => { e.preventDefault(); down(e.clientX, e.clientY); });
+  document.addEventListener('mousemove', e => move(e.clientX, e.clientY));
+  document.addEventListener('mouseup', up);
+
+  head.addEventListener('touchstart', e => down(e.touches[0].clientX, e.touches[0].clientY), { passive: true });
+  document.addEventListener('touchmove', e => { if (dragging) move(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+  document.addEventListener('touchend', up);
+})();
+
+// ── SUN (TIME OF DAY) POPUP — fixed position, not draggable ──
+(function() {
+  const pop = document.getElementById('av-sunpop');
+  if (!pop) return;
+  window.avOpenSunPop = () => { pop.classList.add('open'); };
+  window.avCloseSunPop = () => { pop.classList.remove('open'); };
+})();
+
+// PS data channel — send raw command string so Blueprint receives e.g. "tod_0.583" directly
+window.avCmd = cmd => {
+  try {
+    if (window.avAmInControl && !window.avAmInControl()) { if (window.avNudgeNoControl) window.avNudgeNoControl(); return; }
+    const ps = window.pixelStreaming || window.PixelStreaming;
+    if (ps && ps.emitUIInteraction) ps.emitUIInteraction(cmd);
+  } catch(e) { console.warn('avCmd:', cmd, e); }
+};
+
+// Auto-enable FakeMouseWithTouches after stream connects
+function avEnableFakeTouch() {
+  const el = document.getElementById('FakeMouseWithTouches');
+  if (el && !el.querySelector('input').checked) {
+    el.querySelector('input').click();
+    console.log('[ArchViz] FakeMouseWithTouches enabled');
+  } else if (!el) {
+    setTimeout(avEnableFakeTouch, 1000);
+  }
+}
+
+// Trigger after play overlay hides (stream started)
+const avObserver = new MutationObserver(() => {
+  const play = document.getElementById('playOverlay');
+  const connect = document.getElementById('connectOverlay');
+  if (play && connect) {
+    if (play.classList.contains('hiddenState') && connect.classList.contains('hiddenState')) {
+      setTimeout(avEnableFakeTouch, 1500);
+      avObserver.disconnect();
+    }
+  }
+});
+avObserver.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
+
+// ── JOYSTICK (WASD emulation) ────────────────────────────────
+window.avToggleJoystickVisible = function() {
+  const wrap = document.getElementById('av-joystick-wrap');
+  const visible = wrap.classList.toggle('visible');
+  const btn = document.querySelector('.av-radial-joystick');
+  if (btn) btn.classList.toggle('active', visible);
+};
+window.toggleJoystick = window.avToggleJoystickVisible; // backward compat
+
+// Auto-show joystick by default on mobile/touch devices
+const avIsMobile = ('ontouchstart' in window) || navigator.maxTouchPoints > 0 || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+if (avIsMobile) {
+  const wrap = document.getElementById('av-joystick-wrap');
+  const btn = document.querySelector('.av-radial-joystick');
+  if (wrap) wrap.classList.add('visible');
+  if (btn) btn.classList.add('active');
+}
+
+(function(){
+  const DEAD = 0.12, MAX = 38;
+  let active = false, center = {x:0,y:0};
+
+  // Send move command — values encoded as 0-1 (0.5 = center) to avoid negative signs
+  // Blueprint remaps: value * 2 - 1 to get back to -1 to 1
+  let moveInterval = null;
+  let currentMove = 'move_0.500_0.500';
+
+  function sendMove(nx, ny) {
+    const ex = ((nx + 1) / 2).toFixed(3);
+    const ey = ((-ny + 1) / 2).toFixed(3); // invert Y so up = forward
+    currentMove = 'move_' + ex + '_' + ey;
+  }
+
+  function startMoveLoop() {
+    if (moveInterval) return;
+    moveInterval = setInterval(() => avCmd(currentMove), 16);
+  }
+
+  function stopMoveLoop() {
+    clearInterval(moveInterval);
+    moveInterval = null;
+    avCmd('move_0.500_0.500');
+  }
+
+  function update(cx, cy) {
+    if (!active) return;
+    const dx = cx - center.x, dy = cy - center.y;
+    const dist = Math.min(Math.sqrt(dx*dx+dy*dy), MAX);
+    const ang = Math.atan2(dy, dx);
+    const nx = Math.cos(ang)*dist/MAX;
+    const ny = Math.sin(ang)*dist/MAX;
+    const t = document.getElementById('av-joystick-thumb');
+    if (t) t.style.transform = `translate(calc(-50% + ${Math.cos(ang)*dist}px), calc(-50% + ${Math.sin(ang)*dist}px))`;
+    sendMove(Math.abs(nx) > DEAD ? nx : 0, Math.abs(ny) > DEAD ? ny : 0);
+  }
+
+  function start(cx, cy) {
+    const el = document.getElementById('av-joystick');
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    center = { x: r.left + r.width/2, y: r.top + r.height/2 };
+    active = true;
+    startMoveLoop();
+    update(cx, cy);
+  }
+
+  function stop() {
+    active = false;
+    stopMoveLoop();
+    const t = document.getElementById('av-joystick-thumb');
+    if (t) t.style.transform = 'translate(-50%, -50%)';
+  }
+
+  document.addEventListener('mousedown',  e => { if (e.target.closest('#av-joystick')) { e.preventDefault(); start(e.clientX, e.clientY); } });
+  document.addEventListener('mousemove',  e => { if (active) update(e.clientX, e.clientY); });
+  document.addEventListener('mouseup',    () => { if (active) stop(); });
+  document.addEventListener('touchstart', e => { if (e.target.closest('#av-joystick')) { e.preventDefault(); start(e.touches[0].clientX, e.touches[0].clientY); } }, {passive:false});
+  document.addEventListener('touchmove',  e => { if (active) { e.preventDefault(); update(e.touches[0].clientX, e.touches[0].clientY); } }, {passive:false});
+  document.addEventListener('touchend',   () => { if (active) stop(); });
+})();
+
+// FPS
+let avLastT = 0, avFps = 0;
+const countFPS = t => {
+  if (avLastT) avFps = Math.round(avFps * 0.85 + (1000 / (t - avLastT)) * 0.15);
+  avLastT = t;
+  const pill = document.getElementById('av-fps');
+  if (pill) { pill.textContent = avFps + ' FPS'; pill.className = 'av-fps' + (avFps > 0 && avFps < 30 ? ' bad' : ''); }
+  requestAnimationFrame(countFPS);
+};
+requestAnimationFrame(countFPS);
+
+})();
+
+// ── FIRST-TIME ONBOARDING ────────────────────────────────────────
+// Shows a brief guided tooltip pointing at the radial hub and the
+// joystick on a user's very first visit. Dismissed permanently once
+// they interact with either control or tap "Entendido".
+(function avOnboardingInit() {
+  const STORAGE_KEY = 'archviz_onboarding_seen_v1';
+  const alreadySeen = (() => {
+    try { return localStorage.getItem(STORAGE_KEY) === '1'; } catch(e) { return false; }
+  })();
+  if (alreadySeen) return;
+
+  const dim       = document.getElementById('av-onb-dim');
+  const hubWrap   = document.getElementById('av-hub-wrap');
+  const hubBtn    = document.getElementById('av-hub-btn');
+  const pulseHub  = document.getElementById('av-onb-pulse-hub');
+  const tipHub    = document.getElementById('av-onb-tip-hub');
+  const joyWrap   = document.getElementById('av-joystick-wrap');
+  const pulseJoy  = document.getElementById('av-onb-pulse-joystick');
+  const tipJoy    = document.getElementById('av-onb-tip-joystick');
+
+  if (!hubWrap || !joyWrap) return;
+
+  function positionTip(tip, targetEl, arrowSide) {
+    const r = targetEl.getBoundingClientRect();
+    if (arrowSide === 'left') {
+      // tooltip sits to the LEFT of the target (target is on the right side of screen)
+      tip.style.top = (r.top + r.height / 2 - 40) + 'px';
+      tip.style.left = (r.left - tip.offsetWidth - 18) + 'px';
+    } else if (arrowSide === 'bottom') {
+      // tooltip sits ABOVE the target (joystick is near bottom of screen)
+      tip.style.left = (r.left + r.width / 2 - tip.offsetWidth / 2) + 'px';
+      tip.style.top = (r.top - tip.offsetHeight - 16) + 'px';
+    }
+  }
+
+  function showStep() {
+    // Only show onboarding for the joystick if it's actually visible (mobile)
+    const joyVisible = joyWrap.classList.contains('visible');
+
+    dim.classList.add('visible');
+    pulseHub.style.display = 'block';
+    tipHub.classList.add('visible');
+    positionTip(tipHub, hubWrap, 'left');
+
+    if (joyVisible) {
+      pulseJoy.style.display = 'block';
+      tipJoy.classList.add('visible');
+      positionTip(tipJoy, joyWrap, 'bottom');
+    }
+
+    window.addEventListener('resize', repositionAll);
+  }
+
+  function repositionAll() {
+    if (tipHub.classList.contains('visible')) positionTip(tipHub, hubWrap, 'left');
+    if (tipJoy.classList.contains('visible')) positionTip(tipJoy, joyWrap, 'bottom');
+  }
+
+  function dismiss() {
+    dim.classList.remove('visible');
+    tipHub.classList.remove('visible');
+    tipJoy.classList.remove('visible');
+    pulseHub.style.display = 'none';
+    pulseJoy.style.display = 'none';
+    window.removeEventListener('resize', repositionAll);
+    try { localStorage.setItem(STORAGE_KEY, '1'); } catch(e) {}
+  }
+
+  window.avOnboardingSkip = dismiss;
+
+  // Dismiss automatically the moment the user interacts with either control
+  hubBtn.addEventListener('click', dismiss, { once: true, capture: true });
+  document.getElementById('av-joystick').addEventListener('mousedown', dismiss, { once: true, capture: true });
+  document.getElementById('av-joystick').addEventListener('touchstart', dismiss, { once: true, capture: true, passive: true });
+  dim.addEventListener('click', dismiss);
+
+  // Wait for the stream to actually connect before showing onboarding —
+  // no point guiding controls over a connect/play overlay.
+  const waitForStream = new MutationObserver(() => {
+    const play = document.getElementById('playOverlay');
+    const connect = document.getElementById('connectOverlay');
+    if (play && connect && play.classList.contains('hiddenState') && connect.classList.contains('hiddenState')) {
+      waitForStream.disconnect();
+      setTimeout(showStep, 1200);
+    }
+  });
+  waitForStream.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
+})();
