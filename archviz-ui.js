@@ -64,6 +64,7 @@
     } catch (e) {}
   }
 
+  let lastHitchSoundAt = 0;
   function bumpBadge() {
     const wrap = document.getElementById('av-hitch-wrap');
     const count = document.getElementById('av-hitch-count');
@@ -72,6 +73,11 @@
     wrap.classList.remove('flash');
     void wrap.offsetWidth; // restart animation
     wrap.classList.add('flash');
+    // Throttled — a rough patch can fire several hitches in quick succession,
+    // and a sound on every single one would be exactly the kind of fatigue
+    // this whole feature is supposed to avoid.
+    const now = performance.now();
+    if (now - lastHitchSoundAt > 8000) { avSound('hitch'); lastHitchSoundAt = now; }
   }
 
   function logEvent(type, detail) {
@@ -141,6 +147,7 @@
   let startMs = null;
   let tickInterval = null;
   let ended = false;
+  let warnedAtWarn = false, warnedAtCritical = false; // edge-detect so each cue fires once, not every tick
 
   function fmt(ms) {
     const s = Math.max(0, Math.ceil(ms / 1000));
@@ -156,9 +163,12 @@
       el.classList.toggle('warn', remaining <= WARN_AT_MS && remaining > CRITICAL_AT_MS);
       el.classList.toggle('critical', remaining <= CRITICAL_AT_MS && remaining > 0);
     }
+    if (remaining <= CRITICAL_AT_MS && remaining > 0 && !warnedAtCritical) { warnedAtCritical = true; avSound('critical'); }
+    else if (remaining <= WARN_AT_MS && remaining > CRITICAL_AT_MS && !warnedAtWarn) { warnedAtWarn = true; avSound('warn'); }
     if (remaining <= 0) {
       ended = true;
       clearInterval(tickInterval);
+      avSound('sessionEnd');
       if (typeof window.avExportPerfLog === 'function') window.avExportPerfLog();
       try { window.pixelStreaming && window.pixelStreaming.disconnect(); } catch (e) {}
     }
@@ -169,8 +179,22 @@
       setTimeout(attachWhenReady, 200);
       return;
     }
-    window.pixelStreaming.addEventListener('videoInitialized', () => {
+    window.pixelStreaming.addEventListener('videoInitialized', async () => {
       if (startMs) return;
+      // Free-mode sessions (see launcher's session-mode toggle) have no
+      // queue and no forced timeout — check before starting the countdown
+      // so an open/guided session never gets cut off mid-walkthrough.
+      let freeMode = false;
+      try {
+        const r = await fetch('https://api.g-741studio.com/api/status').then(res => res.json());
+        freeMode = r.sessionMode === 'free';
+      } catch (e) { /* launcher-server unreachable — default to timed, the safer assumption */ }
+
+      if (freeMode) {
+        const el = document.getElementById('av-session-time');
+        if (el) { el.textContent = '∞'; el.classList.remove('warn', 'critical'); }
+        return;
+      }
       startMs = Date.now();
       tick();
       tickInterval = setInterval(tick, 1000);
@@ -192,6 +216,7 @@
   const HEARTBEAT_MS = 8000;
   let myId = null;
   let state = { hostId: null, controllerId: null, count: 1, participants: [] };
+  let wasInControl = null; // null = "not yet known" so the very first render never fires a transition sound
 
   // Fail-open: until we've actually joined a room, don't block input — that
   // way a launcher-server outage degrades to today's ungated single-viewer
@@ -199,6 +224,7 @@
   window.avAmInControl = () => !myId || state.controllerId === myId;
 
   window.avNudgeNoControl = () => {
+    avSound('denied');
     const btn = document.getElementById('av-raisehand-btn');
     if (!btn) return;
     btn.classList.remove('nudge');
@@ -223,6 +249,11 @@
 
     const inControl = window.avAmInControl();
     const controller = state.participants.find(p => p.id === state.controllerId);
+
+    if (myId && wasInControl !== null && inControl !== wasInControl) {
+      avSound(inControl ? 'granted' : 'lost');
+    }
+    wasInControl = inControl;
 
     const gate = document.getElementById('av-controlgate');
     if (gate) {
@@ -266,6 +297,7 @@
   window.avToggleRaiseHand = async () => {
     const me = state.participants.find(p => p.id === myId);
     const next = !(me && me.raisedHand);
+    avSound(next ? 'toggleOn' : 'toggleOff');
     await api('/api/room/raise-hand', { id: myId, raised: next });
     poll();
   };
@@ -296,6 +328,61 @@
     });
   }
   attachWhenReady();
+})();
+
+// ── UI SOUND — synthesized, no audio files, deliberately quiet ───────────
+// Short Web Audio tones (sine/triangle sweeps with a fast-attack/fast-decay
+// envelope) rather than sample playback — keeps this dependency-free and
+// gives the "console UI" character (think ship's HUD, not retro 8-bit) from
+// pure synthesis. Volumes are kept low (0.03-0.05) and durations short
+// (<150ms) on purpose: this has to survive a 15-minute session without
+// becoming the thing the visitor remembers. Distinct sounds per action
+// (rather than one blip reused everywhere) is what keeps repetition from
+// reading as noise.
+(function setupUISound() {
+  let audioCtx = null;
+  function ctx() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    return audioCtx;
+  }
+
+  function tone({ freq = 880, endFreq = null, duration = 0.08, type = 'sine', volume = 0.045, delay = 0 }) {
+    try {
+      const ac = ctx();
+      const t0 = ac.currentTime + delay;
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t0);
+      if (endFreq) osc.frequency.exponentialRampToValueAtTime(Math.max(endFreq, 1), t0 + duration);
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(volume, t0 + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+      osc.connect(gain).connect(ac.destination);
+      osc.start(t0);
+      osc.stop(t0 + duration + 0.03);
+    } catch (e) { /* audio unavailable — never block the UI action over this */ }
+  }
+
+  const sounds = {
+    tap:        () => tone({ freq: 1250, duration: 0.04, type: 'sine', volume: 0.03 }),
+    select:     () => tone({ freq: 1500, duration: 0.035, type: 'sine', volume: 0.035 }),
+    open:       () => tone({ freq: 520, endFreq: 950, duration: 0.08, type: 'sine', volume: 0.04 }),
+    close:      () => tone({ freq: 900, endFreq: 420, duration: 0.07, type: 'sine', volume: 0.035 }),
+    toggleOn:   () => tone({ freq: 680, endFreq: 1150, duration: 0.09, type: 'triangle', volume: 0.045 }),
+    toggleOff:  () => tone({ freq: 1050, endFreq: 600, duration: 0.08, type: 'triangle', volume: 0.038 }),
+    confirm:    () => { tone({ freq: 720, duration: 0.05, volume: 0.04 }); tone({ freq: 1180, duration: 0.08, volume: 0.045, delay: 0.06 }); },
+    denied:     () => tone({ freq: 300, duration: 0.09, type: 'square', volume: 0.025 }),
+    granted:    () => { tone({ freq: 520, duration: 0.06, volume: 0.04 }); tone({ freq: 880, duration: 0.07, volume: 0.045, delay: 0.07 }); tone({ freq: 1320, duration: 0.1, volume: 0.05, delay: 0.15 }); },
+    lost:       () => { tone({ freq: 880, duration: 0.08, volume: 0.038 }); tone({ freq: 520, duration: 0.11, volume: 0.032, delay: 0.08 }); },
+    warn:       () => { tone({ freq: 640, duration: 0.05, type: 'square', volume: 0.028 }); tone({ freq: 640, duration: 0.05, type: 'square', volume: 0.028, delay: 0.14 }); },
+    critical:   () => { tone({ freq: 720, duration: 0.05, type: 'square', volume: 0.032 }); tone({ freq: 720, duration: 0.05, type: 'square', volume: 0.032, delay: 0.11 }); tone({ freq: 720, duration: 0.05, type: 'square', volume: 0.032, delay: 0.22 }); },
+    sessionEnd: () => { tone({ freq: 900, duration: 0.09, volume: 0.045 }); tone({ freq: 650, duration: 0.09, volume: 0.04, delay: 0.1 }); tone({ freq: 400, duration: 0.14, volume: 0.035, delay: 0.2 }); },
+    hitch:      () => tone({ freq: 260, duration: 0.06, type: 'sine', volume: 0.02 }),
+  };
+
+  window.avSound = name => { if (sounds[name]) sounds[name](); };
 })();
 
 // ── FONTS & ICONS ────────────────────────────────────────────
@@ -1147,9 +1234,10 @@ shell.innerHTML = `
 document.body.appendChild(shell);
 
 // ── JS ───────────────────────────────────────────────────────
-window.avSetMode = el => { document.querySelectorAll('.av-mode').forEach(t => t.classList.remove('active')); el.classList.add('active'); };
-window.avRoom = (el, id) => { document.querySelectorAll('.av-room').forEach(c => c.classList.remove('active')); el.classList.add('active'); document.getElementById('av-stat-room').textContent = el.textContent; avCmd('room_' + id); };
+window.avSetMode = el => { avSound('select'); document.querySelectorAll('.av-mode').forEach(t => t.classList.remove('active')); el.classList.add('active'); };
+window.avRoom = (el, id) => { avSound('select'); document.querySelectorAll('.av-room').forEach(c => c.classList.remove('active')); el.classList.add('active'); document.getElementById('av-stat-room').textContent = el.textContent; avCmd('room_' + id); };
 window.avMatTab = (el, category) => {
+  avSound('tap');
   document.querySelectorAll('.av-mat-tab').forEach(t => t.classList.remove('active'));
   el.classList.add('active');
   document.querySelectorAll('.av-mat-palette').forEach(p => p.classList.remove('active'));
@@ -1157,12 +1245,13 @@ window.avMatTab = (el, category) => {
   if (target) target.classList.add('active');
 };
 window.avMat = (el, id) => {
+  avSound('select');
   const palette = el.closest('.av-mat-palette');
   (palette || document).querySelectorAll('.av-mat').forEach(s => s.classList.remove('active'));
   el.classList.add('active');
   avCmd(id);
 };
-window.avView = (el, id) => { document.querySelectorAll('.av-view').forEach(v => v.classList.remove('active')); el.classList.add('active'); document.getElementById('av-stat-view').textContent = el.textContent.trim(); avCmd('view_' + id); };
+window.avView = (el, id) => { avSound('select'); document.querySelectorAll('.av-view').forEach(v => v.classList.remove('active')); el.classList.add('active'); document.getElementById('av-stat-view').textContent = el.textContent.trim(); avCmd('view_' + id); };
 
 // Time of day
 // Mapped to pitch range -185 to 5 (-90 = noon at slider 0.5)
@@ -1248,6 +1337,7 @@ setTimeout(() => {
 
 // Utils
 window.avFullscreen = () => {
+  avSound((document.fullscreenElement || document.webkitFullscreenElement) ? 'toggleOff' : 'toggleOn');
   const icon = document.getElementById('av-fs-icon');
   const psBtn = document.getElementById('fullscreenButton');
 
@@ -1274,16 +1364,19 @@ window.avFullscreen = () => {
 };
 window.avScreenshot = () => {
   const v = document.querySelector('video'); if (!v) return;
+  avSound('confirm');
   const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
   c.getContext('2d').drawImage(v, 0, 0);
   const a = document.createElement('a'); a.href = c.toDataURL('image/png'); a.download = 'archviz-' + Date.now() + '.png'; a.click();
 };
 window.avShare = btn => {
   navigator.clipboard.writeText(location.href).then(() => {
+    avSound('confirm');
     const orig = btn.innerHTML; btn.innerHTML = '<i class="ti ti-check"></i>'; setTimeout(() => btn.innerHTML = orig, 1500);
   });
 };
 window.avPSSettings = () => {
+  avSound('tap');
   const btn = document.getElementById('settingsButton');
   if (btn) { btn.style.display = 'flex'; btn.click(); }
 };
@@ -1300,6 +1393,7 @@ window.avPSSettings = () => {
   function openMenu() {
     if (isOpen) return;
     isOpen = true;
+    avSound('open');
     hubWrap.classList.remove('closing');
     hubWrap.classList.add('open');
     hubBtn.querySelector('i').className = 'ti ti-x';
@@ -1308,6 +1402,7 @@ window.avPSSettings = () => {
   function closeMenu() {
     if (!isOpen) return;
     isOpen = false;
+    avSound('close');
     hubWrap.classList.remove('open');
     hubWrap.classList.add('closing');
     hubBtn.querySelector('i').className = 'ti ti-plus';
@@ -1316,6 +1411,7 @@ window.avPSSettings = () => {
   }
 
   window.avRadialAction = (action) => {
+    avSound('tap');
     closeMenu();
     setTimeout(() => {
       if (action === 'screenshot') window.avScreenshot();
@@ -1395,8 +1491,8 @@ window.addEventListener('resize', () => {
   const head = document.getElementById('av-matpop-head');
   if (!pop || !head) return;
 
-  window.avOpenMatPop = () => { pop.classList.add('open'); };
-  window.avCloseMatPop = () => { pop.classList.remove('open'); };
+  window.avOpenMatPop = () => { avSound('open'); pop.classList.add('open'); };
+  window.avCloseMatPop = () => { avSound('close'); pop.classList.remove('open'); };
 
   let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
   function down(x, y) {
@@ -1428,8 +1524,8 @@ window.addEventListener('resize', () => {
   const head = document.getElementById('av-viewspop-head');
   if (!pop || !head) return;
 
-  window.avOpenViewsPop = () => { pop.classList.add('open'); };
-  window.avCloseViewsPop = () => { pop.classList.remove('open'); };
+  window.avOpenViewsPop = () => { avSound('open'); pop.classList.add('open'); };
+  window.avCloseViewsPop = () => { avSound('close'); pop.classList.remove('open'); };
 
   let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
   function down(x, y) {
@@ -1459,8 +1555,8 @@ window.addEventListener('resize', () => {
 (function() {
   const pop = document.getElementById('av-sunpop');
   if (!pop) return;
-  window.avOpenSunPop = () => { pop.classList.add('open'); };
-  window.avCloseSunPop = () => { pop.classList.remove('open'); };
+  window.avOpenSunPop = () => { avSound('open'); pop.classList.add('open'); };
+  window.avCloseSunPop = () => { avSound('close'); pop.classList.remove('open'); };
 })();
 
 // PS data channel — send raw command string so Blueprint receives e.g. "tod_0.583" directly
@@ -1500,6 +1596,7 @@ avObserver.observe(document.body, { subtree: true, attributes: true, attributeFi
 window.avToggleJoystickVisible = function() {
   const wrap = document.getElementById('av-joystick-wrap');
   const visible = wrap.classList.toggle('visible');
+  avSound(visible ? 'toggleOn' : 'toggleOff');
   const btn = document.querySelector('.av-radial-joystick');
   if (btn) btn.classList.toggle('active', visible);
 };
