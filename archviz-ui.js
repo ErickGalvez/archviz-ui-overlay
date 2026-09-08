@@ -524,7 +524,7 @@ style.textContent = `
 .av-tod-time { font-family: var(--serif); font-size: 13px; font-weight: 300; color: var(--gold); letter-spacing: 0.08em; text-align: center; margin-bottom: 10px; user-select: none; -webkit-user-select: none; transition: opacity 0.15s ease; }
 .av-tod-time.settling { animation: av-tod-pulse 0.7s ease-in-out infinite; }
 @keyframes av-tod-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
-.av-tod-track { height: 3px; background: rgba(255,255,255,0.06); border-radius: 2px; position: relative; cursor: pointer; margin-bottom: 6px; }
+.av-tod-track { height: 3px; background: rgba(255,255,255,0.06); border-radius: 2px; position: relative; cursor: pointer; margin-bottom: 6px; touch-action: none; }
 .av-tod-fill { position: absolute; left: 0; top: 0; height: 100%; background: linear-gradient(90deg, #6b8cba 0%, #c8a96e 55%, #e07040 100%); border-radius: 2px; pointer-events: none; }
 .av-tod-thumb { position: absolute; top: 50%; transform: translate(-50%,-50%); width: 11px; height: 11px; border-radius: 50%; background: var(--gold); border: 1.5px solid var(--bg); cursor: grab; }
 .av-tod-labels { display: flex; justify-content: space-between; font-size: 8px; color: var(--text-dimmer); letter-spacing: 0.05em; user-select: none; -webkit-user-select: none; }
@@ -792,6 +792,7 @@ style.textContent = `
   color: var(--text-dim);
   cursor: grab;
   user-select: none;
+  touch-action: none;
   background: rgba(255,255,255,0.02);
 }
 .av-matpop-head:active { cursor: grabbing; }
@@ -857,6 +858,7 @@ style.textContent = `
   color: var(--text-dim);
   cursor: grab;
   user-select: none;
+  touch-action: none;
   background: rgba(255,255,255,0.02);
 }
 .av-viewspop-head:active { cursor: grabbing; }
@@ -1326,12 +1328,15 @@ const todTrack = () => document.getElementById('av-tod-track');
 document.addEventListener('mouseup', () => { avDragging = false; avTodFlush(); });
 document.addEventListener('touchend', () => { avDragging = false; avTodFlush(); });
 document.addEventListener('mousemove', e => { if (avDragging) { const t = todTrack(); applyTod((e.clientX - t.getBoundingClientRect().left) / t.offsetWidth); }});
-document.addEventListener('touchmove', e => { if (avDragging) { const t = todTrack(); applyTod((e.touches[0].clientX - t.getBoundingClientRect().left) / t.offsetWidth); }}, {passive:true});
+document.addEventListener('touchmove', e => { if (avDragging) { e.preventDefault(); const t = todTrack(); applyTod((e.touches[0].clientX - t.getBoundingClientRect().left) / t.offsetWidth); }}, {passive:false});
 setTimeout(() => {
   const t = todTrack();
   if (t) {
     t.addEventListener('mousedown', e => { avDragging = true; applyTod((e.clientX - t.getBoundingClientRect().left) / t.offsetWidth); });
-    t.addEventListener('touchstart', e => { avDragging = true; applyTod((e.touches[0].clientX - t.getBoundingClientRect().left) / t.offsetWidth); e.stopPropagation(); }, {passive:true});
+    // passive:false + preventDefault so iOS Safari treats this as a drag,
+    // not a text-selection/highlight gesture on the track (touch-action:
+    // none on .av-tod-track alone wasn't enough to stop it).
+    t.addEventListener('touchstart', e => { e.preventDefault(); avDragging = true; applyTod((e.touches[0].clientX - t.getBoundingClientRect().left) / t.offsetWidth); e.stopPropagation(); }, {passive:false});
   }
 }, 500);
 
@@ -1513,8 +1518,8 @@ window.addEventListener('resize', () => {
   document.addEventListener('mousemove', e => move(e.clientX, e.clientY));
   document.addEventListener('mouseup', up);
 
-  head.addEventListener('touchstart', e => down(e.touches[0].clientX, e.touches[0].clientY), { passive: true });
-  document.addEventListener('touchmove', e => { if (dragging) move(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+  head.addEventListener('touchstart', e => { e.preventDefault(); down(e.touches[0].clientX, e.touches[0].clientY); }, { passive: false });
+  document.addEventListener('touchmove', e => { if (dragging) { e.preventDefault(); move(e.touches[0].clientX, e.touches[0].clientY); } }, { passive: false });
   document.addEventListener('touchend', up);
 })();
 
@@ -1546,8 +1551,8 @@ window.addEventListener('resize', () => {
   document.addEventListener('mousemove', e => move(e.clientX, e.clientY));
   document.addEventListener('mouseup', up);
 
-  head.addEventListener('touchstart', e => down(e.touches[0].clientX, e.touches[0].clientY), { passive: true });
-  document.addEventListener('touchmove', e => { if (dragging) move(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+  head.addEventListener('touchstart', e => { e.preventDefault(); down(e.touches[0].clientX, e.touches[0].clientY); }, { passive: false });
+  document.addEventListener('touchmove', e => { if (dragging) { e.preventDefault(); move(e.touches[0].clientX, e.touches[0].clientY); } }, { passive: false });
   document.addEventListener('touchend', up);
 })();
 
