@@ -166,12 +166,25 @@
     if (remaining <= CRITICAL_AT_MS && remaining > 0 && !warnedAtCritical) { warnedAtCritical = true; avSound('critical'); }
     else if (remaining <= WARN_AT_MS && remaining > CRITICAL_AT_MS && !warnedAtWarn) { warnedAtWarn = true; avSound('warn'); }
     if (remaining <= 0) {
-      ended = true;
-      clearInterval(tickInterval);
-      avSound('sessionEnd');
-      if (typeof window.avExportPerfLog === 'function') window.avExportPerfLog();
+      showEnded();
       try { window.pixelStreaming && window.pixelStreaming.disconnect(); } catch (e) {}
     }
+  }
+
+  // Shown either when our own countdown hits zero, or when the connection
+  // dies for any other reason (server-side kill from someone else's turn
+  // ending, a crash, a network drop). Without this, the stream page — which
+  // is served BY Wilbur and dies the moment Wilbur is killed — leaves the
+  // visitor stuck looking at a dead feed with no backend left to poll and
+  // no way back to the site to request another session.
+  function showEnded() {
+    if (ended) return;
+    ended = true;
+    clearInterval(tickInterval);
+    avSound('sessionEnd');
+    if (typeof window.avExportPerfLog === 'function') window.avExportPerfLog();
+    const el = document.getElementById('av-sessionend');
+    if (el) el.classList.add('active');
   }
 
   function attachWhenReady() {
@@ -179,6 +192,7 @@
       setTimeout(attachWhenReady, 200);
       return;
     }
+    window.pixelStreaming.addEventListener('webRtcDisconnected', () => showEnded());
     window.pixelStreaming.addEventListener('videoInitialized', async () => {
       if (startMs) return;
       // Free-mode sessions (see launcher's session-mode toggle) have no
@@ -601,6 +615,38 @@ style.textContent = `
 }
 .av-controlgate-hand.active { background: var(--gold); color: var(--bg); }
 .av-controlgate-hand.nudge { animation: av-hitch-flash 0.5s ease-out; }
+
+/* ── SESSION ENDED — shown when the 15-min timer hits zero. Without this,
+   the feed just goes dark with no way back to the site: this page is
+   served by Wilbur, and Wilbur gets killed along with the session, so
+   there's no live backend left for this page to poll or recover through. ── */
+.av-sessionend {
+  position: fixed; inset: 0; z-index: 90;
+  display: none; align-items: center; justify-content: center;
+  background: rgba(8,8,7,0.92);
+  backdrop-filter: blur(6px);
+}
+.av-sessionend.active { display: flex; }
+.av-sessionend-card {
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  text-align: center;
+  padding: 32px 28px;
+  max-width: 320px;
+}
+.av-sessionend-card i { font-size: 28px; color: var(--gold); margin-bottom: 4px; }
+.av-sessionend-title { font-family: var(--serif); font-size: 18px; color: var(--text); }
+.av-sessionend-sub { font-family: var(--mono); font-size: 11px; color: var(--text-dim); line-height: 1.5; }
+.av-sessionend-btn {
+  margin-top: 10px;
+  padding: 10px 22px;
+  border-radius: 99px;
+  border: 0.5px solid var(--gold);
+  background: var(--gold-dim);
+  color: var(--gold);
+  font-family: var(--mono); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;
+  text-decoration: none;
+  cursor: pointer;
+}
 
 /* ── HAND QUEUE — visible only to whoever currently has control ── */
 .av-handqueue {
@@ -1100,6 +1146,15 @@ shell.innerHTML = `
     <i class="ti ti-lock"></i>
     <span id="av-controlgate-label"></span>
     <button class="av-controlgate-hand" id="av-raisehand-btn" onclick="avToggleRaiseHand()"><i class="ti ti-hand-stop"></i> Raise Hand</button>
+  </div>
+</div>
+
+<div class="av-sessionend" id="av-sessionend">
+  <div class="av-sessionend-card">
+    <i class="ti ti-clock-check"></i>
+    <div class="av-sessionend-title">Your session has ended</div>
+    <div class="av-sessionend-sub">Thanks for exploring the space — you can request another live session anytime.</div>
+    <a class="av-sessionend-btn" href="https://g-741studio.com/archviz/">Request Another Session</a>
   </div>
 </div>
 
