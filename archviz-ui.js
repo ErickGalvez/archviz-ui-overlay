@@ -42,6 +42,36 @@
   attachWhenReady();
 })();
 
+// ── CAMERA LOOK SENSITIVITY — dial down how fast a drag/swipe spins the
+// camera. Both mouse-drag-look and touch-swipe-look funnel through the
+// same 'MouseMove' handler in Epic's frontend as [coordX, coordY, deltaX,
+// deltaY] - wrapping that one handler and scaling the delta fixes both at
+// once, without touching Epic's bundled player.js at all. Absolute coords
+// (coordX/Y) are left untouched so click/hover targeting stays accurate;
+// only the look-rotation delta is scaled down.
+(function setupCameraSensitivity() {
+  const SENSITIVITY = 0.35; // fraction of the real movement - lower = slower turn
+  function attachWhenReady() {
+    if (!window.pixelStreaming || typeof window.pixelStreaming.addEventListener !== 'function') {
+      setTimeout(attachWhenReady, 200);
+      return;
+    }
+    let patched = false;
+    window.pixelStreaming.addEventListener('videoInitialized', () => {
+      if (patched) return;
+      const wrtc = window.pixelStreaming.webRtcController;
+      const handlers = wrtc && wrtc.streamMessageController && wrtc.streamMessageController.toStreamerHandlers;
+      const original = handlers && handlers.get('MouseMove');
+      if (!handlers || !original) return;
+      handlers.set('MouseMove', data => {
+        original([data[0], data[1], Math.round(data[2] * SENSITIVITY), Math.round(data[3] * SENSITIVITY)]);
+      });
+      patched = true;
+    });
+  }
+  attachWhenReady();
+})();
+
 // ── SESSION PERFORMANCE MONITOR — logs real hitches/drops, not the tab's rAF rate ──
 // The "FPS" pill further down measures the browser's own animation-frame cadence,
 // which is a poor proxy for stream health (it reads ~60 regardless of whether a
