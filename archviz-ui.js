@@ -1154,7 +1154,7 @@ shell.innerHTML = `
     <i class="ti ti-clock-check"></i>
     <div class="av-sessionend-title">Your session has ended</div>
     <div class="av-sessionend-sub">Thanks for exploring the space — you can request another live session anytime.</div>
-    <a class="av-sessionend-btn" href="https://g-741studio.com/archviz/">Request Another Session</a>
+    <a class="av-sessionend-btn" href="https://g-741studio.com/archviz/#session">Request Another Session</a>
   </div>
 </div>
 
