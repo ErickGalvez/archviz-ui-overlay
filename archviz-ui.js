@@ -1422,6 +1422,24 @@ window.avFullscreen = () => {
     if (icon) icon.className = 'ti ti-maximize';
   }
 };
+
+// iOS only allows requestFullscreen()/webkitEnterFullscreen() when called
+// synchronously inside a real user gesture. The radial menu's Fullscreen
+// toggle fires way too late for that — by the time anyone taps it, the
+// video has already started playing inline, so on iOS it falls back to
+// Safari's own native fullscreen video player (the "default" play/pause
+// button visitors were seeing instead of ours). Entering fullscreen in the
+// SAME tap that hits Epic's connect/play button fixes it for one-tap use.
+document.addEventListener('click', e => {
+  // Safari can fire click with a text node as the target; closest() only
+  // exists on Element, and this listener runs on every click on the page.
+  const target = e.target instanceof Element ? e.target : e.target.parentElement;
+  if (!target || !target.closest('#connectButton, #playButton')) return;
+  const psBtn = document.getElementById('fullscreenButton');
+  if (psBtn && !(document.fullscreenElement || document.webkitFullscreenElement)) {
+    psBtn.click();
+  }
+}, true);
 window.avScreenshot = () => {
   const v = document.querySelector('video'); if (!v) return;
   avSound('confirm');
