@@ -1094,7 +1094,7 @@ shell.innerHTML = `
 <div class="av-shell">
   <header class="av-topbar">
     <div class="av-logo">ArchViz</div>
-    <div class="av-proj">Residência · Live Preview</div>
+    <div class="av-proj">Casa Wabi · Live Preview</div>
     <div class="av-gap"></div>
     <div class="av-status"><div class="av-dot"></div><span>Live</span><span class="av-session-sep">·</span><span id="av-session-time">15:00</span></div>
   </header>
@@ -1111,9 +1111,9 @@ shell.innerHTML = `
     <button class="av-tool" title="Front View" onclick="avCmd('cam_front')"><i class="ti ti-square"></i></button>
     <button class="av-tool" title="Perspective" onclick="avCmd('cam_persp')"><i class="ti ti-3d-cube-sphere"></i></button>
     <div class="av-bgap"></div>
-    <div class="av-stat">Room <b id="av-stat-room">Living Room</b></div>
+    <div class="av-stat">Room <b id="av-stat-room">Courtyard</b></div>
     <div class="av-ssep"></div>
-    <div class="av-stat">View <b id="av-stat-view">Entry Sequence</b></div>
+    <div class="av-stat">View <b id="av-stat-view">Street Passage</b></div>
     <div class="av-ssep"></div>
     <div class="av-stat">Viewers <b id="av-stat-viewers">1</b></div>
     <div class="av-bsep"></div>
@@ -1131,11 +1131,11 @@ shell.innerHTML = `
     <div class="av-section">
       <div class="av-slabel">Saved Views</div>
       <div class="av-view-list">
-        <div class="av-view active" onclick="avView(this,'entry')"><div class="av-vdot"></div>Entry Sequence</div>
-        <div class="av-view" onclick="avView(this,'living_garden')"><div class="av-vdot"></div>Living → Garden</div>
-        <div class="av-view" onclick="avView(this,'kitchen_overview')"><div class="av-vdot"></div>Kitchen Overview</div>
-        <div class="av-view" onclick="avView(this,'master_balcony')"><div class="av-vdot"></div>Master Balcony</div>
-        <div class="av-view" onclick="avView(this,'aerial_nw')"><div class="av-vdot"></div>Aerial NW</div>
+        <div class="av-view active" onclick="avView(this,'entry')"><div class="av-vdot"></div>Street Passage</div>
+        <div class="av-view" onclick="avView(this,'courtyard')"><div class="av-vdot"></div>Café Courtyard</div>
+        <div class="av-view" onclick="avView(this,'pond')"><div class="av-vdot"></div>Pond Railing</div>
+        <div class="av-view" onclick="avView(this,'sculpture_hall')"><div class="av-vdot"></div>Sculpture Hall</div>
+        <div class="av-view" onclick="avView(this,'overlook')"><div class="av-vdot"></div>Terrace Overlook</div>
       </div>
     </div>
     <div class="av-section">
@@ -1151,11 +1151,11 @@ shell.innerHTML = `
 
 <!-- Floating room/camera chips — disabled, consolidated into bottom strip + Views popup
 <div class="av-rooms">
-  <div class="av-room active" onclick="avRoom(this,'living_room')">Living Room</div>
-  <div class="av-room" onclick="avRoom(this,'kitchen')">Kitchen</div>
-  <div class="av-room" onclick="avRoom(this,'master_suite')">Master Suite</div>
-  <div class="av-room" onclick="avRoom(this,'library')">Library</div>
-  <div class="av-room" onclick="avRoom(this,'garden')">Garden</div>
+  <div class="av-room active" onclick="avRoom(this,'courtyard')">Courtyard</div>
+  <div class="av-room" onclick="avRoom(this,'pond')">Koi Pond</div>
+  <div class="av-room" onclick="avRoom(this,'gallery')">Red Disc Gallery</div>
+  <div class="av-room" onclick="avRoom(this,'top_gallery')">Top Gallery</div>
+  <div class="av-room" onclick="avRoom(this,'roof_terrace')">Roof Terrace</div>
 </div>
 
 <div class="av-cams">
@@ -1264,19 +1264,19 @@ shell.innerHTML = `
   <div class="av-viewspop-body">
     <div class="av-vp-label">Rooms</div>
     <div class="av-room-grid">
-      <div class="av-room active" onclick="avRoom(this,'living_room')">Living Room</div>
-      <div class="av-room" onclick="avRoom(this,'kitchen')">Kitchen</div>
-      <div class="av-room" onclick="avRoom(this,'master_suite')">Master Suite</div>
-      <div class="av-room" onclick="avRoom(this,'library')">Library</div>
-      <div class="av-room" onclick="avRoom(this,'garden')">Garden</div>
+      <div class="av-room active" onclick="avRoom(this,'courtyard')">Courtyard</div>
+      <div class="av-room" onclick="avRoom(this,'pond')">Koi Pond</div>
+      <div class="av-room" onclick="avRoom(this,'gallery')">Red Disc Gallery</div>
+      <div class="av-room" onclick="avRoom(this,'top_gallery')">Top Gallery</div>
+      <div class="av-room" onclick="avRoom(this,'roof_terrace')">Roof Terrace</div>
     </div>
     <div class="av-vp-label">Saved Views</div>
     <div class="av-view-list">
-      <div class="av-view active" onclick="avView(this,'entry')"><div class="av-vdot"></div>Entry Sequence</div>
-      <div class="av-view" onclick="avView(this,'living_garden')"><div class="av-vdot"></div>Living → Garden</div>
-      <div class="av-view" onclick="avView(this,'kitchen_overview')"><div class="av-vdot"></div>Kitchen Overview</div>
-      <div class="av-view" onclick="avView(this,'master_balcony')"><div class="av-vdot"></div>Master Balcony</div>
-      <div class="av-view" onclick="avView(this,'aerial_nw')"><div class="av-vdot"></div>Aerial NW</div>
+      <div class="av-view active" onclick="avView(this,'entry')"><div class="av-vdot"></div>Street Passage</div>
+      <div class="av-view" onclick="avView(this,'courtyard')"><div class="av-vdot"></div>Café Courtyard</div>
+      <div class="av-view" onclick="avView(this,'pond')"><div class="av-vdot"></div>Pond Railing</div>
+      <div class="av-view" onclick="avView(this,'sculpture_hall')"><div class="av-vdot"></div>Sculpture Hall</div>
+      <div class="av-view" onclick="avView(this,'overlook')"><div class="av-vdot"></div>Terrace Overlook</div>
     </div>
   </div>
 </div>
