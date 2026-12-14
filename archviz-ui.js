@@ -1702,6 +1702,28 @@ window.addEventListener('resize', () => {
   window.avCloseSunPop = () => { avSound('close'); pop.classList.remove('open'); };
 })();
 
+// ── LOW-LATENCY PLAYOUT ─────────────────────────────────────
+// Browsers hold ~80 ms of video in the jitter buffer by default. For an interactive stream that is pure input lag, so every
+// incoming track asks for the smallest buffer (jitterBufferTarget, older Chrome: playoutDelayHint). The browser still grows
+// it on its own if the network gets jittery. Wraps RTCPeerConnection before the player connects (on "Click to start").
+(function avLowLatencyPlayout() {
+  const Native = window.RTCPeerConnection;
+  if (!Native || Native.__avLowLatency) return;
+  const tune = (receiver) => {
+    try { if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0; } catch (e) {}
+    try { receiver.playoutDelayHint = 0; } catch (e) {}
+  };
+  function Wrapped(...args) {
+    const pc = new Native(...args);
+    pc.addEventListener('track', (e) => tune(e.receiver));
+    return pc;
+  }
+  Wrapped.prototype = Native.prototype;
+  Object.setPrototypeOf(Wrapped, Native);
+  Wrapped.__avLowLatency = true;
+  window.RTCPeerConnection = Wrapped;
+})();
+
 // PS data channel — send raw command string so Blueprint receives e.g. "tod_0.583" directly
 window.avCmd = cmd => {
   try {
