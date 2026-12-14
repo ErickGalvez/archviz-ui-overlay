@@ -752,6 +752,36 @@ style.textContent = `
   font-family: var(--mono);
 }
 
+/* Interact (doors, gates, portholes): bottom-right, under the right thumb on phones */
+.av-interact-wrap {
+  position: fixed;
+  bottom: calc(var(--bottom-h) + 30px);
+  right: 26px;
+  z-index: 21;
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  pointer-events: all;
+}
+.av-interact-btn {
+  width: 66px; height: 66px; border-radius: 50%;
+  background: rgba(8,8,7,0.75);
+  border: 0.5px solid var(--gold);
+  color: var(--gold);
+  display: grid; place-items: center;
+  font-size: 26px;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  touch-action: none;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+.av-interact-btn:hover { background: rgba(200,169,110,0.16); }
+.av-interact-btn.pressed { transform: scale(0.9); background: rgba(200,169,110,0.3); }
+.av-interact-btn:focus-visible { outline: 1px solid var(--gold); outline-offset: 3px; }
+.av-interact-label {
+  font-size: 8px; letter-spacing: 0.1em; text-transform: uppercase;
+  color: var(--text-dimmer); font-family: var(--mono);
+}
+@media (pointer: fine) { .av-interact-label::after { content: ' · E'; } }
+
 /* ── FLOATING HUB + RADIAL MENU ──────────────────────────────── */
 .av-hub-wrap {
   position: fixed;
@@ -1304,6 +1334,11 @@ shell.innerHTML = `
   <div class="av-joystick-label">Move</div>
 </div>
 
+<div class="av-interact-wrap" id="av-interact-wrap">
+  <button class="av-interact-btn" id="av-interact-btn" type="button" title="Open / close the door in front of you (E)" aria-label="Interact: open or close the door in front of you"><i class="ti ti-door"></i></button>
+  <div class="av-interact-label">Interact</div>
+</div>
+
 <div class="av-onb-dim" id="av-onb-dim"></div>
 <div class="av-onb-tip" id="av-onb-tip-hub" data-arrow="left">
   <div class="av-onb-tip-arrow"></div>
@@ -1699,6 +1734,24 @@ const avObserver = new MutationObserver(() => {
   }
 });
 avObserver.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
+
+// ── INTERACT: doors, gates, portholes (CWStreamCommands 'interact', same as E in the build) ──
+(function() {
+  const btn = document.getElementById('av-interact-btn');
+  if (!btn) return;
+  let last = 0;
+  const fire = (e) => {
+    if (e) { e.preventDefault(); e.stopPropagation(); }
+    const now = Date.now(); if (now - last < 350) return; last = now;   // one toggle per tap (touch + click both fire)
+    if (window.avSound) window.avSound('select');
+    if (navigator.vibrate) navigator.vibrate(12);
+    btn.classList.add('pressed'); setTimeout(() => btn.classList.remove('pressed'), 160);
+    window.avCmd('interact');
+  };
+  btn.addEventListener('touchstart', fire, { passive: false });
+  btn.addEventListener('click', fire);
+  btn.addEventListener('mousedown', e => e.stopPropagation());       // keep the stream from grabbing the pointer
+})();
 
 // ── JOYSTICK (WASD emulation) ────────────────────────────────
 window.avToggleJoystickVisible = function() {
