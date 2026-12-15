@@ -23,8 +23,11 @@
   function applyPlayoutDelayHint(pc) {
     if (!pc) return;
     pc.getReceivers().forEach(r => {
-      if (r.track && r.track.kind === 'video' && 'playoutDelayHint' in r) {
-        r.playoutDelayHint = 0.1;
+      // 2026-12-14: 40 ms, the same as avLowLatencyPlayout below. This hook runs after the track starts, so at 0.1 it
+      // overrode the lower value and Chrome held ~90 ms of video (measured), which is input lag on every move.
+      if (r.track && r.track.kind === 'video') {
+        try { if ('jitterBufferTarget' in r) r.jitterBufferTarget = 40; } catch (e) {}
+        try { if ('playoutDelayHint' in r) r.playoutDelayHint = 0.04; } catch (e) {}
       }
     });
   }
