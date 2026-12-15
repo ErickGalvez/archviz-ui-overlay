@@ -1765,8 +1765,10 @@ window.addEventListener('resize', () => {
   const Native = window.RTCPeerConnection;
   if (!Native || Native.__avLowLatency) return;
   const tune = (receiver) => {
-    try { if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0; } catch (e) {}
-    try { receiver.playoutDelayHint = 0; } catch (e) {}
+    // 40 ms: low enough to feel instant, enough to ride out mobile / TURN jitter without micro-stutters
+    // (EG-CONN-v1: 0 risks stutter on relayed connections, ~100 ms felt laggy; the browser still grows it on real jitter)
+    try { if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 40; } catch (e) {}
+    try { receiver.playoutDelayHint = 0.04; } catch (e) {}
   };
   function Wrapped(...args) {
     const pc = new Native(...args);
