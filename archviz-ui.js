@@ -752,6 +752,36 @@ style.textContent = `
   font-family: var(--mono);
 }
 
+/* City mode ("What's nearby?") */
+.av-city-wrap { position: fixed; bottom: calc(var(--bottom-h) + 132px); right: 26px; z-index: 21; display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: all; }
+.av-city-btn { width: 54px; height: 54px; border-radius: 50%; background: rgba(8,8,7,0.75); border: 0.5px solid var(--gold); color: var(--gold); display: grid; place-items: center;
+  font-size: 22px; cursor: pointer; backdrop-filter: blur(8px); transition: transform .12s ease, background .12s ease; position: relative; }
+.av-city-btn:hover { background: rgba(200,169,110,0.16); }
+.av-city-btn .av-city-tip { position: absolute; right: 64px; top: 50%; transform: translateY(-50%); white-space: nowrap; font: 11px var(--mono); letter-spacing: .06em;
+  color: var(--text); background: rgba(8,8,7,0.85); border: 0.5px solid var(--border-hover); padding: 5px 9px; border-radius: 6px; opacity: 0; pointer-events: none; transition: opacity .15s; }
+.av-city-btn:hover .av-city-tip, .av-city-btn:focus-visible .av-city-tip { opacity: 1; }
+body.av-city .av-city-wrap, body.av-city .av-interact-wrap { display: none; }
+
+.av-cw-loading { position: fixed; inset: 0; z-index: 400; background: #0b0d0f; opacity: 0; pointer-events: none; transition: opacity .35s ease; }
+.av-cw-loading.on { opacity: 1; pointer-events: all; }
+.av-cw-loading canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.av-cw-load-text { position: absolute; left: 50%; bottom: 13%; transform: translateX(-50%); font: 12px var(--mono); letter-spacing: .12em; text-transform: uppercase;
+  color: var(--text); background: rgba(8,8,7,.7); padding: 8px 14px; border-radius: 99px; border: 0.5px solid var(--border-hover); white-space: nowrap; }
+.av-cw-load-bar { position: absolute; left: 30%; right: 30%; bottom: calc(13% - 18px); height: 2px; background: rgba(255,255,255,.15); border-radius: 2px; overflow: hidden; }
+.av-cw-load-bar i { display: block; height: 100%; width: 0; background: var(--gold); transition: width .2s linear; }
+
+.av-city-bar { position: fixed; left: 50%; bottom: calc(var(--bottom-h) + 18px); transform: translateX(-50%); z-index: 22; display: none; gap: 8px; align-items: center;
+  background: rgba(8,8,7,0.78); border: 0.5px solid var(--border-hover); border-radius: 16px; padding: 8px 10px; backdrop-filter: blur(10px); pointer-events: all; max-width: calc(100vw - 24px); overflow-x: auto; }
+body.av-city .av-city-bar { display: flex; }
+.av-poi-btn { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 58px; padding: 4px 2px; background: none; border: 0; border-radius: 10px; cursor: pointer; color: var(--text-dim, #aaa); opacity: .55; transition: opacity .15s, background .15s; }
+.av-poi-btn img { width: 34px; height: 34px; display: block; }
+.av-poi-btn span { font: 9px var(--mono); letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; }
+.av-poi-btn.on { opacity: 1; background: rgba(255,255,255,.08); color: var(--text); }
+.av-city-sep { width: 1px; align-self: stretch; background: var(--border-hover); margin: 0 4px; }
+.av-city-tool { width: 38px; height: 38px; border-radius: 50%; border: 0.5px solid var(--border-hover); background: rgba(255,255,255,.04); color: var(--text); display: grid; place-items: center; font-size: 17px; cursor: pointer; flex: 0 0 auto; }
+.av-city-tool.back { width: auto; padding: 0 14px; border-radius: 99px; border-color: var(--gold); color: var(--gold); font: 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; gap: 6px; display: flex; align-items: center; }
+@media (max-width: 700px) { .av-poi-btn { min-width: 46px; } .av-poi-btn img { width: 28px; height: 28px; } .av-poi-btn span { display: none; } .av-city-bar { bottom: calc(var(--bottom-h) + 140px); } }
+
 /* Interact (doors, gates, portholes): bottom-right, under the right thumb on phones */
 .av-interact-wrap {
   position: fixed;
@@ -1334,6 +1364,31 @@ shell.innerHTML = `
   <div class="av-joystick-label">Move</div>
 </div>
 
+<div class="av-city-wrap" id="av-city-wrap">
+  <button class="av-city-btn" id="av-city-btn" type="button" aria-label="What's nearby? See the neighbourhood around the building"><i class="ti ti-buildings"></i><span class="av-city-tip">What's nearby?</span></button>
+  <div class="av-interact-label">Nearby</div>
+</div>
+
+<div class="av-cw-loading" id="av-cw-loading" aria-hidden="true">
+  <canvas id="av-cw-zoom"></canvas>
+  <div class="av-cw-load-bar"><i id="av-cw-load-bar"></i></div>
+  <div class="av-cw-load-text" id="av-cw-load-msg">Loading the neighbourhood…</div>
+</div>
+
+<div class="av-city-bar" id="av-city-bar" role="toolbar" aria-label="Places nearby">
+  <button class="av-poi-btn" data-cat="metro" type="button" title="Metro stations and lines"><img src="cw-icons/T_CW_POI_metro.png" alt=""><span>Metro</span></button>
+  <button class="av-poi-btn" data-cat="metrobus" type="button" title="Metrobús stations and lines"><img src="cw-icons/T_CW_POI_metrobus.png" alt=""><span>Metrobús</span></button>
+  <button class="av-poi-btn" data-cat="ecobici" type="button" title="Ecobici stations and bike lanes"><img src="cw-icons/T_CW_POI_ecobici.png" alt=""><span>Ecobici</span></button>
+  <button class="av-poi-btn" data-cat="groceries" type="button" title="Supermarkets"><img src="cw-icons/T_CW_POI_groceries.png" alt=""><span>Groceries</span></button>
+  <button class="av-poi-btn" data-cat="museums" type="button" title="Museums"><img src="cw-icons/T_CW_POI_museums.png" alt=""><span>Museums</span></button>
+  <button class="av-poi-btn" data-cat="banks" type="button" title="Banks"><img src="cw-icons/T_CW_POI_banks.png" alt=""><span>Banks</span></button>
+  <div class="av-city-sep"></div>
+  <button class="av-city-tool" id="av-city-zoomin" type="button" title="Zoom in"><i class="ti ti-plus"></i></button>
+  <button class="av-city-tool" id="av-city-zoomout" type="button" title="Zoom out"><i class="ti ti-minus"></i></button>
+  <button class="av-city-tool" id="av-city-reset" type="button" title="Reset view"><i class="ti ti-focus-centered"></i></button>
+  <button class="av-city-tool back" id="av-city-back" type="button" title="Back inside the building"><i class="ti ti-door-enter"></i>Inside</button>
+</div>
+
 <div class="av-interact-wrap" id="av-interact-wrap">
   <button class="av-interact-btn" id="av-interact-btn" type="button" title="Open / close the door in front of you (E)" aria-label="Interact: open or close the door in front of you"><i class="ti ti-door"></i></button>
   <div class="av-interact-label">Interact</div>
@@ -1756,6 +1811,75 @@ const avObserver = new MutationObserver(() => {
   }
 });
 avObserver.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
+
+// ── CITY MODE ("What's nearby?") ───────────────────────────
+// The build answers mode switches with Pixel Streaming responses "city_ready" / "interior_ready" (CWModeManager). While it
+// switches and the map streams in, a loading layer plays the pre-rendered zoom-out (60 frames) over the video.
+(function() {
+  const btn = document.getElementById('av-city-btn'); if (!btn) return;
+  const layer = document.getElementById('av-cw-loading'), cv = document.getElementById('av-cw-zoom'), msg = document.getElementById('av-cw-load-msg'), bar = document.getElementById('av-cw-load-bar');
+  const N = 60, frames = []; let loaded = 0, busy = false, inCity = false;
+  const waiters = {};
+  function preload() {
+    if (frames.length) return;
+    for (let i = 0; i < N; i++) { const im = new Image(); im.onload = () => { loaded++; }; im.src = 'cw-zoom/f' + String(i).padStart(3, '0') + '.webp'; frames.push(im); }
+  }
+  btn.addEventListener('pointerenter', preload, { once: true });
+  function listen() {
+    const ps = window.pixelStreaming || window.PixelStreaming;
+    if (!ps || !ps.addResponseEventListener || listen.done) return;
+    ps.addResponseEventListener('cw-mode', (r) => { const k = String(r).replace(/"/g, '').trim(); if (waiters[k]) { waiters[k](); delete waiters[k]; } });
+    listen.done = true;
+  }
+  const waitFor = (name, ms) => new Promise((res) => { waiters[name] = res; setTimeout(() => { if (waiters[name]) { delete waiters[name]; res(); } }, ms); });
+  function draw(i) {
+    const im = frames[Math.max(0, Math.min(N - 1, i))]; if (!im || !im.complete || !im.naturalWidth) return;
+    const w = cv.clientWidth, h = cv.clientHeight, dpr = Math.min(devicePixelRatio || 1, 2);
+    if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+    const ctx = cv.getContext('2d'); const s = Math.max(cv.width / im.naturalWidth, cv.height / im.naturalHeight);
+    const dw = im.naturalWidth * s, dh = im.naturalHeight * s; ctx.drawImage(im, (cv.width - dw) / 2, (cv.height - dh) / 2, dw, dh);
+  }
+  function play(reverse, ms) {
+    return new Promise((res) => {
+      const t0 = performance.now();
+      (function step(now) {
+        const p = Math.min(1, (now - t0) / ms); const e = p < .5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;   // ease in-out
+        draw(Math.round((reverse ? 1 - e : e) * (N - 1))); bar.style.width = (p * 100).toFixed(0) + '%';
+        if (p < 1) requestAnimationFrame(step); else res();
+      })(t0);
+    });
+  }
+  async function go(toCity) {
+    if (busy) return; busy = true; preload(); listen();
+    msg.textContent = toCity ? 'Loading the neighbourhood…' : 'Back to the building…';
+    bar.style.width = '0';
+    // wait (briefly) for the first frames so the layer never opens on black
+    for (let i = 0; i < 20 && loaded < 12; i++) await new Promise((r) => setTimeout(r, 50));
+    draw(toCity ? 0 : N - 1); layer.classList.add('on');
+    await new Promise((r) => setTimeout(r, 350));
+    const ready = waitFor(toCity ? 'city_ready' : 'interior_ready', 15000);
+    window.avCmd(toCity ? 'mode_city' : 'mode_interior');
+    await Promise.all([play(!toCity, 2800), ready]);
+    inCity = toCity; document.body.classList.toggle('av-city', toCity);
+    if (!toCity) document.querySelectorAll('.av-poi-btn.on').forEach((b) => b.classList.remove('on'));
+    if (window.avSound) window.avSound(toCity ? 'open' : 'close');
+    layer.classList.remove('on'); busy = false;
+  }
+  btn.addEventListener('click', () => go(true));
+  document.getElementById('av-city-back').addEventListener('click', () => go(false));
+  document.querySelectorAll('.av-poi-btn').forEach((b) => b.addEventListener('click', () => {
+    const on = !b.classList.contains('on'); b.classList.toggle('on', on);
+    if (window.avSound) window.avSound('select');
+    window.avCmd('poi_' + b.dataset.cat + (on ? '_on' : '_off'));
+  }));
+  document.getElementById('av-city-reset').addEventListener('click', () => window.avCmd('city_reset'));
+  [['av-city-zoomin', 'zoom_in'], ['av-city-zoomout', 'zoom_out']].forEach(([id, cmd]) => {
+    const el = document.getElementById(id); let t = null;
+    const stop = () => { clearInterval(t); t = null; };
+    el.addEventListener('pointerdown', (e) => { e.preventDefault(); window.avCmd(cmd); stop(); t = setInterval(() => window.avCmd(cmd), 140); });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => el.addEventListener(ev, stop));
+  });
+})();
 
 // ── INTERACT: doors, gates, portholes (CWStreamCommands 'interact', same as E in the build) ──
 (function() {
