@@ -220,12 +220,31 @@
     if (el) el.classList.add('active');
   }
 
+  // Over the viewer cap (Wilbur --max_players, launcher start_wilbur.bat MAX_VIEWERS) the server answers
+  // subscribeFailed: reuse the session-end card to say the demo is full instead of a black screen.
+  function showFull() {
+    if (ended) return;
+    ended = true;
+    clearInterval(tickInterval);
+    const es = (navigator.language || '').toLowerCase().startsWith('es');
+    const el = document.getElementById('av-sessionend');
+    if (!el) return;
+    const t = el.querySelector('.av-sessionend-title'), s = el.querySelector('.av-sessionend-sub'), b = el.querySelector('.av-sessionend-btn'), i = el.querySelector('i');
+    if (i) i.className = 'ti ti-users';
+    if (t) t.textContent = es ? 'La demo está llena' : 'The demo is full right now';
+    if (s) s.textContent = es ? 'Ya hay el máximo de personas viendo la transmisión en vivo. Intenta de nuevo en unos minutos.'
+                              : 'The live stream already has as many viewers as it can serve. Please try again in a few minutes.';
+    if (b) { b.textContent = es ? 'Intentar de nuevo' : 'Try again'; b.setAttribute('href', location.href); }
+    el.classList.add('active');
+  }
+
   function attachWhenReady() {
     if (!window.pixelStreaming || typeof window.pixelStreaming.addEventListener !== 'function') {
       setTimeout(attachWhenReady, 200);
       return;
     }
     window.pixelStreaming.addEventListener('webRtcDisconnected', () => showEnded());
+    window.pixelStreaming.addEventListener('subscribeFailed', () => showFull());
     window.pixelStreaming.addEventListener('videoInitialized', async () => {
       if (startMs) return;
       // Free-mode sessions (see launcher's session-mode toggle) have no
